@@ -1,5 +1,7 @@
 # MediaConverter · 音视频格式转换器
 
+当前版本：**v0.1.2**
+
 基于 **Python + PySide6 + FFmpeg** 的 Windows 桌面音视频/图片格式转换与处理工具。界面采用深/浅双主题与 Photoshop 风格可拖动分区，覆盖常用格式互转、无损音频导出、峰值检测与音量调整、视频换轨（自动波形同步）、音视频混流、合并、视频转 GIF、视频截帧等常用功能。
 
 ![格式转换（深色）](docs/screenshots/convert.png)

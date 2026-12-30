@@ -32,7 +32,7 @@ from widgets.merge_page import MergePage
 from widgets.other_page import OtherPage
 from widgets.settings_page import SettingsPage
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "0.1.2"
 
 
 class MainWindow(QMainWindow):
