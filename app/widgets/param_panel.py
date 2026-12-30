@@ -9,7 +9,6 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
-    QCompleter,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -122,8 +121,39 @@ class ParamPanel(QWidget):
         self._content_layout_left.addStretch(1)
         self._content_layout.addStretch(1)
 
+        self._register_section(self.processing_section, "convert_processing", False)
+        self._register_section(self.audio_adv_section, "convert_audio_adv", False)
+        self._register_section(self.watermark_section, "convert_watermark", False)
+        self._register_section(self.subtitle_section, "convert_subtitle", False)
+
         self._refresh_preset_combo()
         self.set_options(ConvertOptions(), emit=False)
+
+    def _register_section(self, section: CollapsibleSection, key: str, default: bool) -> None:
+        states = self.settings.get("section_states", {})
+        expanded = bool(states.get(key, default)) if isinstance(states, dict) else default
+        section.set_expanded(expanded)
+        section.toggled.connect(lambda value, k=key: self._save_section_state(k, value))
+
+    def _save_section_state(self, key: str, expanded: bool) -> None:
+        states = self.settings.get("section_states", {})
+        if not isinstance(states, dict):
+            states = {}
+        states[key] = bool(expanded)
+        self.settings.set("section_states", states)
+
+    def reset_layout(self) -> None:
+        for section, key in (
+            (self.processing_section, "convert_processing"),
+            (self.audio_adv_section, "convert_audio_adv"),
+            (self.watermark_section, "convert_watermark"),
+            (self.subtitle_section, "convert_subtitle"),
+        ):
+            section.set_expanded(False)
+            self._save_section_state(key, False)
+
+    def refresh_presets(self) -> None:
+        self._refresh_preset_combo()
 
     # ================================================================== build
     def _build_preset_card(self) -> None:
@@ -157,32 +187,63 @@ class ParamPanel(QWidget):
         title = QLabel("输出格式")
         title.setProperty("role", "sectionTitle")
         card.body().addWidget(title)
-        hint = QLabel("在对应类别的搜索框中输入格式名（如 mp4 / mkv / avi / mp3 / aac / jpg / pdf），或展开下拉列表选择")
+        hint = QLabel("点击对应类别的下拉框，展开列表后单击选择格式（含全部常用与扩展格式）")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         card.body().addWidget(hint)
 
         for kind in ("video", "audio", "image"):
             combo = ComboBox()
-            combo.setEditable(True)
-            combo.setInsertPolicy(ComboBox.InsertPolicy.NoInsert)
-            completer = combo.completer()
-            if completer is not None:
-                completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-                completer.setFilterMode(Qt.MatchFlag.MatchContains)
-                completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+            combo.setEditable(False)
             for key in FORMAT_KINDS[kind]:
                 spec = ALL_FORMATS[key]
                 combo.addItem(f"{spec.label} · {spec.desc}", key)
                 item = combo.model().item(combo.count() - 1)
                 if item is not None:
                     item.setToolTip(f"{spec.label}（{KIND_LABELS[kind]}）— {spec.desc}")
-            line_edit = combo.lineEdit()
-            if line_edit is not None:
-                line_edit.setPlaceholderText(f"搜索或选择{KIND_LABELS[kind]}格式（{len(FORMAT_KINDS[kind])} 种）…")
+            combo.setPlaceholderText(f"点击选择{KIND_LABELS[kind]}格式（{len(FORMAT_KINDS[kind])} 种）…")
             combo.activated.connect(lambda _idx, c=combo: self._on_format_combo_activated(c))
             self._format_combos[kind] = combo
             card.body().addWidget(field_row(KIND_LABELS[kind], combo, 48))
+
+        self.image_quality_spin = SpinBox()
+        self.image_quality_spin.setRange(1, 100)
+        self.image_quality_spin.setValue(85)
+        self.image_quality_spin.setSuffix(" %")
+        self.image_quality_spin.valueChanged.connect(self._on_any_change)
+        self.image_quality_field = field_row("图片质量", self.image_quality_spin, 48)
+        card.body().addWidget(self.image_quality_field)
+
+        self.image_size_combo = ComboBox()
+        self.image_size_combo.addItem("原始尺寸", "original")
+        self.image_size_combo.addItem("自定义尺寸", "custom")
+        self.image_size_combo.currentIndexChanged.connect(self._on_any_change)
+        self.image_size_field = field_row("图片尺寸", self.image_size_combo, 48)
+        card.body().addWidget(self.image_size_field)
+
+        image_size_widget = QWidget()
+        image_size_layout = QHBoxLayout(image_size_widget)
+        image_size_layout.setContentsMargins(0, 0, 0, 0)
+        image_size_layout.setSpacing(6)
+        self.image_w_spin = SpinBox()
+        self.image_w_spin.setRange(16, 16384)
+        self.image_w_spin.setValue(1280)
+        self.image_w_spin.valueChanged.connect(self._on_any_change)
+        self.image_h_spin = SpinBox()
+        self.image_h_spin.setRange(16, 16384)
+        self.image_h_spin.setValue(720)
+        self.image_h_spin.valueChanged.connect(self._on_any_change)
+        image_size_layout.addWidget(self.image_w_spin, 1)
+        x_hint = QLabel("×")
+        x_hint.setProperty("role", "muted")
+        image_size_layout.addWidget(x_hint)
+        image_size_layout.addWidget(self.image_h_spin, 1)
+        self.image_keep_check = QCheckBox("保持比例")
+        self.image_keep_check.setChecked(True)
+        self.image_keep_check.toggled.connect(self._on_any_change)
+        image_size_layout.addWidget(self.image_keep_check)
+        self.image_custom_field = field_row("宽 × 高", image_size_widget, 48)
+        card.body().addWidget(self.image_custom_field)
         self._content_layout_left.addWidget(card)
 
     def _build_gif_hint_card(self) -> None:
@@ -514,12 +575,14 @@ class ParamPanel(QWidget):
         self.trim_start_edit = QLineEdit()
         self.trim_start_edit.setPlaceholderText("如 00:00:05 或 5（留空=从头）")
         self.trim_start_edit.textChanged.connect(self._on_any_change)
-        body.addWidget(field_row("起始时间", self.trim_start_edit))
+        self.trim_start_row = field_row("起始时间", self.trim_start_edit)
+        body.addWidget(self.trim_start_row)
 
         self.trim_end_edit = QLineEdit()
         self.trim_end_edit.setPlaceholderText("如 00:01:30 或 90（留空=到结尾）")
         self.trim_end_edit.textChanged.connect(self._on_any_change)
-        body.addWidget(field_row("结束时间", self.trim_end_edit))
+        self.trim_end_row = field_row("结束时间", self.trim_end_edit)
+        body.addWidget(self.trim_end_row)
 
         self.speed_spin = DoubleSpinBox()
         self.speed_spin.setRange(0.25, 4.0)
@@ -528,7 +591,8 @@ class ParamPanel(QWidget):
         self.speed_spin.setValue(1.0)
         self.speed_spin.setSuffix(" x")
         self.speed_spin.valueChanged.connect(self._on_any_change)
-        body.addWidget(field_row("播放速度", self.speed_spin))
+        self.speed_row = field_row("播放速度", self.speed_spin)
+        body.addWidget(self.speed_row)
 
         self.rotate_combo = ComboBox()
         for label, data in (
@@ -908,8 +972,13 @@ class ParamPanel(QWidget):
                 combo.setCurrentIndex(idx if idx >= 0 else -1)
             else:
                 combo.setCurrentIndex(-1)
-                combo.setEditText("")
         self._loading = prev_loading
+
+        self.image_quality_spin.setValue(max(1, min(100, int(opts.image_quality or 85))))
+        self._set_combo_data(self.image_size_combo, opts.image_resize_mode or "original")
+        self.image_w_spin.setValue(max(16, min(16384, int(opts.image_width or 1280))))
+        self.image_h_spin.setValue(max(16, min(16384, int(opts.image_height or 720))))
+        self.image_keep_check.setChecked(bool(opts.image_keep_aspect))
 
         # video
         self._set_combo_data(self.v_codec_combo, opts.v_codec)
@@ -1084,6 +1153,12 @@ class ParamPanel(QWidget):
         opts.subtitle_path = self.subtitle_edit.text().strip()
         opts.subtitle_mode = str(self.subtitle_mode_combo.currentData() or "off")
 
+        opts.image_quality = int(self.image_quality_spin.value())
+        opts.image_resize_mode = str(self.image_size_combo.currentData() or "original")
+        opts.image_width = int(self.image_w_spin.value())
+        opts.image_height = int(self.image_h_spin.value())
+        opts.image_keep_aspect = bool(self.image_keep_check.isChecked())
+
         opts.output_dir_mode = str(self.out_dir_combo.currentData() or "source")
         opts.custom_output_dir = self.out_dir_edit.text().strip()
         opts.collision_policy = str(self.collision_combo.currentData() or "rename")
@@ -1099,15 +1174,20 @@ class ParamPanel(QWidget):
         self.video_card.setVisible(is_video_like)
         self.audio_card.setVisible(fmt.kind in ("video", "audio") and not is_gif)
 
+        is_image = fmt.kind == "image"
         processing_card = self.processing_section.parentWidget()
         if processing_card is not None:
-            processing_card.setVisible(fmt.kind in ("video", "audio") and not is_gif)
+            processing_card.setVisible(fmt.kind in ("video", "audio", "image") and not is_gif)
         wm_card = self.watermark_section.parentWidget()
         if wm_card is not None:
             wm_card.setVisible(is_video_like)
         sub_card = self.subtitle_section.parentWidget()
         if sub_card is not None:
             sub_card.setVisible(is_video_like)
+
+        self.image_quality_field.setVisible(is_image and fmt.key in ("jpg", "webp", "pdf"))
+        self.image_size_field.setVisible(is_image)
+        self.image_custom_field.setVisible(is_image and self.image_size_combo.currentData() == "custom")
 
         # Video controls
         if is_video_like:
@@ -1148,10 +1228,13 @@ class ParamPanel(QWidget):
             osf_preview = "s16" if bits_preview == 16 else "s32"
             self.res_derived_label.setText(f"osf={osf_preview}    output_sample_bits={bits_preview}")
 
-        # Video-only processing rows
-        vi_only = is_video_like
-        for widget in (self.rotate_row, self.flip_row, self.crop_row1, self.crop_row2, self.remove_audio_row):
-            widget.setVisible(vi_only)
+        # Processing rows: visual ops apply to video and image targets
+        visual_ops = is_video_like or is_image
+        for widget in (self.rotate_row, self.flip_row, self.crop_row1, self.crop_row2):
+            widget.setVisible(visual_ops)
+        self.remove_audio_row.setVisible(is_video_like)
+        for widget in (self.trim_start_row, self.trim_end_row, self.speed_row):
+            widget.setVisible(fmt.kind in ("video", "audio") and not is_gif)
 
         # Watermark rows
         wm_type = self.wm_type_combo.currentData()

@@ -150,6 +150,35 @@ IMAGE_FORMATS: tuple[FormatSpec, ...] = (
 # Lossless audio codecs that support the high-quality resampler + 16/24-bit bit depth options.
 HQ_LOSSLESS_AUDIO_CODECS = {"flac", "pcm_s16le", "pcm_s16be", "alac", "wavpack"}
 
+# Source video codecs that can be stream-copied into each target container (None = any codec).
+COPY_VIDEO_CODECS: dict[str, "set[str] | None"] = {
+    "mp4": {"h264", "hevc", "av1", "mpeg4", "vp9"},
+    "mkv": None,
+    "mov": {"h264", "hevc", "mpeg4", "prores", "mjpeg"},
+    "avi": {"mpeg4", "h264", "mjpeg", "msmpeg4v3", "wmv2"},
+    "webm": {"vp8", "vp9", "av1"},
+    "flv": {"h264", "vp6f", "flv1"},
+    "wmv": {"wmv2", "wmv1", "wmv3", "msmpeg4v3"},
+    "ts": {"h264", "hevc", "mpeg2video", "mpeg1video"},
+    "m4v": {"h264", "hevc"},
+    "3gp": {"h264", "mpeg4", "h263"},
+    "mpg": {"mpeg2video", "mpeg1video"},
+    "m2ts": {"h264", "hevc", "mpeg2video"},
+    "mts": {"h264", "hevc", "mpeg2video"},
+    "vob": {"mpeg2video", "mpeg1video"},
+    "ogv": {"theora"},
+    "asf": {"wmv2", "wmv1", "wmv3", "msmpeg4v3"},
+    "mpeg": {"mpeg2video", "mpeg1video"},
+}
+
+
+def video_copy_allowed(fmt_key: str, codec_name: str) -> bool:
+    """Whether a source video codec can be stream-copied into the target container."""
+    if fmt_key not in COPY_VIDEO_CODECS:
+        return True
+    allowed = COPY_VIDEO_CODECS[fmt_key]
+    return allowed is None or (codec_name or "").lower() in allowed
+
 ALL_FORMATS: dict[str, FormatSpec] = {
     spec.key: spec for spec in (*VIDEO_FORMATS, *AUDIO_FORMATS, *IMAGE_FORMATS)
 }

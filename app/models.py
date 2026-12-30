@@ -110,6 +110,13 @@ class ConvertOptions:
     subtitle_path: str = ""
     subtitle_mode: str = "off"
 
+    # Image
+    image_quality: int = 85
+    image_resize_mode: str = "original"
+    image_width: int = 1280
+    image_height: int = 720
+    image_keep_aspect: bool = True
+
     # Output
     output_dir_mode: str = "source"
     custom_output_dir: str = ""

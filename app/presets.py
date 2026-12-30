@@ -104,6 +104,30 @@ BUILT_IN_PRESETS: list[tuple[str, dict[str, Any]]] = [
             "target_format": "png",
         },
     ),
+    (
+        "视频 · WEBM（VP9+Opus）",
+        {
+            "target_format": "webm", "quality_mode": "crf", "crf": 32, "encoder_speed": "fast",
+        },
+    ),
+    (
+        "音频 · AAC 256k",
+        {
+            "target_format": "m4a", "audio_bitrate_kbps": 256, "sample_rate": "48000", "channels": "stereo",
+        },
+    ),
+    (
+        "音频 · ALAC 无损",
+        {
+            "target_format": "alac", "audio_bit_depth": 24, "sample_rate": "original", "channels": "original",
+        },
+    ),
+    (
+        "图片 · GIF 单帧",
+        {
+            "target_format": "img_gif",
+        },
+    ),
 ]
 
 
@@ -186,3 +210,35 @@ class PresetStore:
                 self.save()
                 return True
         return False
+
+    def export_to_file(self, path: str) -> int:
+        payload = [{"name": name, "options": opts} for name, opts in self.user_presets]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+        return len(payload)
+
+    def import_from_file(self, path: str) -> int:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, list):
+            raise ValueError("预设文件格式无效（应为 JSON 列表）。")
+        added = 0
+        for item in loaded:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            options = item.get("options")
+            if not name or not isinstance(options, dict) or self.is_built_in(name):
+                continue
+            replaced = False
+            for idx, (existing, _) in enumerate(self.user_presets):
+                if existing == name:
+                    self.user_presets[idx] = (name, dict(options))
+                    replaced = True
+                    break
+            if not replaced:
+                self.user_presets.append((name, dict(options)))
+            added += 1
+        if added:
+            self.save()
+        return added

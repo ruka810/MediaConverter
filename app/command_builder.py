@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from audio_tools import ResampleSettings
+from audio_tools import ResampleSettings, find_video_stream, subtitle_streams
 from formats import (
     ALL_FORMATS,
     AUDIO_CODECS,
@@ -15,6 +15,7 @@ from formats import (
     VIDEO_CODECS,
     FormatSpec,
     detect_kind_by_ext,
+    video_copy_allowed,
 )
 from ffmpeg_tools import FFmpegTools, HW_ENCODERS
 from image_convert import render_text_watermark
@@ -93,6 +94,49 @@ def prune_args(tools: FFmpegTools, output_path: str) -> list[str]:
         tools.ffmpeg_path, "-y", "-hide_banner", "-nostdin",
         "-progress", "pipe:1", "-nostats", "-loglevel", "warning",
     ]
+
+
+def _default_video_encode_args(fmt_key: str) -> list[str]:
+    """Re-encode video using the target format's default codec and sensible quality."""
+    fmt = ALL_FORMATS.get(fmt_key)
+    if fmt is None or not fmt.default_vcodec:
+        return []
+    spec = VIDEO_CODECS.get(fmt.default_vcodec)
+    if spec is None:
+        return []
+    args = ["-c:v", spec.ffmpeg, "-pix_fmt", "yuv420p"]
+    if spec.preset_kind == "x264":
+        args += ["-preset", "medium"]
+    elif spec.preset_kind == "vp9":
+        args += ["-deadline", "good", "-cpu-used", "4", "-row-mt", "1"]
+    elif spec.preset_kind == "svtav1":
+        args += ["-preset", "8"]
+    if spec.crf_kind == "crf":
+        args += ["-crf", "23"]
+    elif spec.crf_kind in ("vp9", "svtav1"):
+        args += ["-crf", "32", "-b:v", "0"]
+    elif spec.crf_kind == "qscale":
+        args += ["-q:v", "5"]
+    return args
+
+
+def _default_audio_encode_args(fmt_key: str, akey: str, bitrate_kbps: int) -> list[str]:
+    """Encode audio for the target format, falling back to its default audio codec."""
+    fmt = ALL_FORMATS.get(fmt_key)
+    if fmt is None:
+        return []
+    key = akey or "auto"
+    if key == "auto" or (key not in fmt.acodecs and key != "copy"):
+        key = fmt.default_acodec or ""
+    if key == "copy":
+        return ["-c:a", "copy"]
+    spec = AUDIO_CODECS.get(key)
+    if spec is None:
+        return []
+    args = ["-c:a", spec.ffmpeg]
+    if not spec.lossless:
+        args += ["-b:a", f"{max(8, int(bitrate_kbps or 192))}k"]
+    return args
 
 
 def resolve_output_path(
@@ -757,6 +801,12 @@ def plan_convert(
         os.makedirs(out_dir, exist_ok=True)
 
     if fmt.kind == "image":
+        resize = None
+        if options.image_resize_mode == "custom" and int(options.image_width or 0) > 0 and int(options.image_height or 0) > 0:
+            resize = (int(options.image_width), int(options.image_height))
+        crop = None
+        if int(options.crop_w or 0) > 0 and int(options.crop_h or 0) > 0:
+            crop = (int(options.crop_w), int(options.crop_h), max(0, int(options.crop_x or 0)), max(0, int(options.crop_y or 0)))
         return CommandPlan(
             kind="image",
             input_path=input_path,
@@ -764,8 +814,18 @@ def plan_convert(
             actual_output_path=actual_path,
             options=options,
             image_format=fmt.key,
-            image_quality=85,
-            extra={"skip": skip},
+            image_quality=max(1, min(100, int(options.image_quality or 85))),
+            extra={
+                "skip": skip,
+                "image_transform": {
+                    "resize": resize,
+                    "keep_aspect": bool(options.image_keep_aspect),
+                    "rotate": int(options.rotate or 0),
+                    "flip_h": bool(options.flip_h),
+                    "flip_v": bool(options.flip_v),
+                    "crop": crop,
+                },
+            },
         )
     if fmt.kind == "audio":
         return _plan_audio_convert(input_path, options, info, tools, fmt, final_path, actual_path, skip)
@@ -789,13 +849,24 @@ def plan_merge_video(
     tools: FFmpegTools,
     infos: list[MediaInfo],
     temp_dir: str,
+    target_format: str = "mp4",
 ) -> CommandPlan:
     if len(input_paths) < 2:
         raise ValueError("至少需要选择 2 个视频文件")
+    fmt = ALL_FORMATS.get(target_format)
+    if fmt is None or fmt.kind != "video" or fmt.key == "gif":
+        raise ValueError("请选择有效的视频输出格式")
     temp_files: list[str] = []
     duration = sum((i.duration or 0.0) for i in infos)
 
     if not reencode:
+        for path, inf in zip(input_paths, infos):
+            codec_name = str((find_video_stream(inf) or {}).get("codec_name") or "")
+            if codec_name and not video_copy_allowed(fmt.key, codec_name):
+                raise ValueError(
+                    f"目标格式 {fmt.label} 与源画面编码（{codec_name}）不兼容，"
+                    "请勾选「统一重新编码」或改用 MP4 / MKV 等通用格式。"
+                )
         os.makedirs(temp_dir, exist_ok=True)
         list_path = os.path.join(temp_dir, "concat_list.txt")
         lines = []
@@ -842,11 +913,12 @@ def plan_merge_video(
         )
     concat_inputs = "".join(f"[v{i}][a{i}]" for i in range(len(input_paths)))
     parts.append(f"{concat_inputs}concat=n={len(input_paths)}:v=1:a=1[vout][aout]")
+    video_encode = _default_video_encode_args(fmt.key)
+    audio_encode = _default_audio_encode_args(fmt.key, "auto", 192)
     args += [
         "-filter_complex", ";".join(parts),
         "-map", "[vout]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        *video_encode, *audio_encode,
         output_path,
     ]
     return CommandPlan(
@@ -949,32 +1021,90 @@ def plan_mux(
     video_info: MediaInfo,
     audio_info: MediaInfo,
     temp_dir: str,
+    audio_options: Optional[ConvertOptions] = None,
+    offset_ms: int = 0,
+    trim_to_video: bool = True,
+    keep_extra: bool = True,
 ) -> CommandPlan:
     fmt = ALL_FORMATS.get(target_format)
-    if fmt is None or fmt.kind != "video":
+    if fmt is None or fmt.kind != "video" or fmt.key == "gif":
         raise ValueError("请选择有效的视频输出格式")
     if not video_info.has_video:
         raise ValueError("视频源不包含视频流")
     if not audio_info.has_audio:
         raise ValueError("音频源不包含音轨")
-    akey = audio_codec_key or "auto"
+    opts = audio_options or ConvertOptions()
+    akey = str(audio_codec_key or "auto")
     if akey == "auto" or (akey not in fmt.acodecs and akey != "copy"):
         akey = fmt.default_acodec or "aac"
     if akey == "copy" and "copy" not in fmt.acodecs:
         akey = fmt.default_acodec or "aac"
+    source_video_codec = str((find_video_stream(video_info) or {}).get("codec_name") or "")
+    copy_video = video_copy_allowed(fmt.key, source_video_codec)
+    video_track_duration = _video_track_duration(video_info)
+    effective_duration = video_track_duration if (trim_to_video and video_track_duration > 0) else (audio_info.duration or video_track_duration or 0.0)
+
+    rate = int(audio_info.sample_rate or 44100)
+    if opts.sample_rate and opts.sample_rate != "original":
+        try:
+            rate = int(opts.sample_rate)
+        except (TypeError, ValueError):
+            pass
+    af: list[str] = []
+    offset_frames = round(int(offset_ms or 0) * rate / 1000.0)
+    if offset_frames > 0:
+        af.append(f"adelay={offset_frames}S:all=1")
+    elif offset_frames < 0:
+        af.append(f"atrim=start_sample={-offset_frames}")
+        af.append("asetpts=PTS-STARTPTS")
+    af.extend(_audio_filters(opts, True, 1.0, effective_duration))
+
+    if akey == "copy":
+        if af:
+            raise ValueError("音频选择「不重新编码」时不能设置音频偏移、音量、响度、淡入淡出等处理。")
+        audio_args = ["-c:a", "copy"]
+    elif akey in HQ_LOSSLESS_AUDIO_CODECS:
+        hq_filter, hq_encoder_args = _hq_lossless_audio(opts, akey, audio_info)
+        audio_args = list(hq_encoder_args)
+        ch_count = CHANNEL_COUNTS.get(opts.channels or "")
+        if ch_count:
+            audio_args += ["-ac", str(ch_count)]
+        af.append(hq_filter)
+    else:
+        spec = AUDIO_CODECS.get(akey) or AUDIO_CODECS.get("aac")
+        audio_args = ["-c:a", spec.ffmpeg] if spec else ["-c:a", "aac"]
+        if spec is not None and not spec.lossless:
+            audio_args += ["-b:a", f"{max(8, int(audio_bitrate_kbps or 192))}k"]
+        if opts.sample_rate and opts.sample_rate != "original":
+            try:
+                audio_args += ["-ar", str(int(opts.sample_rate))]
+            except (TypeError, ValueError):
+                pass
+        ch_count = CHANNEL_COUNTS.get(opts.channels or "")
+        if ch_count:
+            audio_args += ["-ac", str(ch_count)]
+    if af:
+        audio_args = ["-af", ",".join(af)] + audio_args
 
     args = prune_args(tools, output_path)
-    args += ["-i", video_path, "-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
-    if akey == "copy":
-        args += ["-c:a", "copy"]
+    args += ["-i", video_path, "-i", audio_path, "-map", "0:v:0", "-map", "1:a:0"]
+    if keep_extra:
+        args += ["-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-map_chapters", "0", "-c:t", "copy"]
+        mp4_like = fmt.key in ("mp4", "mov", "m4v", "3gp")
+        for idx, sub in enumerate(subtitle_streams(video_info)):
+            codec_name = sub.get("codec_name")
+            if mp4_like:
+                if codec_name in ("mov_text", "subrip", "ass", "ssa", "text"):
+                    args += [f"-c:s:{idx}", "mov_text"]
+            elif codec_name == "mov_text":
+                args += [f"-c:s:{idx}", "srt"]
+    if copy_video:
+        args += ["-c:v", "copy"]
     else:
-        spec = AUDIO_CODECS.get(akey) or AUDIO_CODECS["aac"]
-        args += ["-c:a", spec.ffmpeg]
-        if not spec.lossless:
-            args += ["-b:a", f"{max(8, int(audio_bitrate_kbps or 192))}k"]
-    # The result always follows the picture length: longer audio is trimmed, shorter audio leaves the rest silent.
-    video_track_duration = _video_track_duration(video_info)
-    if video_track_duration > 0:
+        args += _default_video_encode_args(fmt.key)
+    args += audio_args
+    args += ["-disposition:a:0", "default"]
+    if trim_to_video and video_track_duration > 0:
         args += ["-t", f"{video_track_duration:.3f}"]
     args += [output_path]
     return CommandPlan(
@@ -982,7 +1112,91 @@ def plan_mux(
         input_path=video_path,
         output_path=output_path,
         args=args,
-        duration=video_track_duration or (video_info.duration or 0.0),
+        duration=effective_duration,
+        extra={"hw_used": False, "video_reencoded": not copy_video},
+    )
+
+
+def plan_split_video_only(
+    video_path: str,
+    output_path: str,
+    target_format: str,
+    tools: FFmpegTools,
+    video_info: MediaInfo,
+) -> CommandPlan:
+    fmt = ALL_FORMATS.get(target_format)
+    if fmt is None or fmt.kind != "video" or fmt.key == "gif":
+        raise ValueError("请选择有效的视频输出格式")
+    if not video_info.has_video:
+        raise ValueError("视频源不包含视频流")
+    source_video_codec = str((find_video_stream(video_info) or {}).get("codec_name") or "")
+    copy_video = video_copy_allowed(fmt.key, source_video_codec)
+    args = prune_args(tools, output_path)
+    args += ["-i", video_path, "-map", "0:v:0", "-an", "-sn", "-dn"]
+    if copy_video:
+        args += ["-c:v", "copy"]
+    else:
+        args += _default_video_encode_args(fmt.key)
+    args += [output_path]
+    duration = _video_track_duration(video_info) or (video_info.duration or 0.0)
+    return CommandPlan(
+        kind="ffmpeg",
+        input_path=video_path,
+        output_path=output_path,
+        args=args,
+        duration=duration,
+        extra={"hw_used": False, "video_reencoded": not copy_video},
+    )
+
+
+def plan_split_audio_only(
+    video_path: str,
+    output_path: str,
+    target_format: str,
+    options: Optional[ConvertOptions],
+    tools: FFmpegTools,
+    video_info: MediaInfo,
+) -> CommandPlan:
+    fmt = ALL_FORMATS.get(target_format)
+    if fmt is None or fmt.kind != "audio":
+        raise ValueError("请选择有效的音频输出格式")
+    if not video_info.has_audio:
+        raise ValueError("视频源不包含音轨，无法分离音频")
+    opts = options or ConvertOptions()
+    acodec_key = fmt.default_acodec or "libmp3lame"
+    duration = float(video_info.duration or 0.0)
+    af = _audio_filters(opts, True, 1.0, duration)
+    if acodec_key in HQ_LOSSLESS_AUDIO_CODECS:
+        hq_filter, hq_encoder_args = _hq_lossless_audio(opts, acodec_key, video_info)
+        audio_args = list(hq_encoder_args)
+        ch_count = CHANNEL_COUNTS.get(opts.channels or "")
+        if ch_count:
+            audio_args += ["-ac", str(ch_count)]
+        af.append(hq_filter)
+    else:
+        spec = AUDIO_CODECS.get(acodec_key)
+        audio_args = ["-c:a", spec.ffmpeg] if spec else ["-c:a", "libmp3lame"]
+        if spec is not None and not spec.lossless:
+            audio_args += ["-b:a", f"{max(8, int(opts.audio_bitrate_kbps or 192))}k"]
+        if opts.sample_rate and opts.sample_rate != "original":
+            try:
+                audio_args += ["-ar", str(int(opts.sample_rate))]
+            except (TypeError, ValueError):
+                pass
+        ch_count = CHANNEL_COUNTS.get(opts.channels or "")
+        if ch_count:
+            audio_args += ["-ac", str(ch_count)]
+    args = prune_args(tools, output_path)
+    args += ["-i", video_path, "-map", "0:a:0", "-vn", "-sn", "-dn"]
+    if af:
+        args += ["-af", ",".join(af)]
+    args += audio_args + [output_path]
+    return CommandPlan(
+        kind="ffmpeg",
+        input_path=video_path,
+        output_path=output_path,
+        args=args,
+        duration=duration,
         extra={"hw_used": False},
     )
 
@@ -997,6 +1211,8 @@ def plan_gif(
     loop_infinite: bool,
     tools: FFmpegTools,
     info: MediaInfo,
+    colors: int = 256,
+    dither: str = "sierra2_4a",
 ) -> CommandPlan:
     args = prune_args(tools, output_path)
     start = max(0.0, float(start_s or 0.0))
@@ -1007,9 +1223,12 @@ def plan_gif(
     args += ["-i", input_path]
     w = int(width) if width and int(width) > 0 else 480
     fps_i = max(1, min(60, int(fps or 12)))
+    colors_i = max(8, min(256, int(colors or 256)))
+    dither_method = dither if dither in ("sierra2_4a", "bayer", "none", "floyd_steinberg", "sierra2", "heckbert") else "sierra2_4a"
     vf = (
         f"fps={fps_i},scale={w}:-2:flags=lanczos,"
-        "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a"
+        f"split[s0][s1];[s0]palettegen=stats_mode=diff:max_colors={colors_i}[p];"
+        f"[s1][p]paletteuse=dither={dither_method}"
     )
     args += ["-vf", vf, "-loop", "0" if loop_infinite else "-1", "-an", output_path]
     dur = float(duration_s) if duration_s and duration_s > 0 else max(0.0, (info.duration or 0.0) - start)

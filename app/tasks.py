@@ -45,8 +45,17 @@ def execute_plan(
     on_log: Optional[Callable[[str], None]] = None,
 ) -> tuple[int, str, bool]:
     if plan.kind == "image":
+        ops = plan.extra.get("image_transform") or {}
         try:
-            convert_image(plan.input_path, plan.actual_output_path, plan.image_format, plan.image_quality)
+            convert_image(
+                plan.input_path, plan.actual_output_path, plan.image_format, plan.image_quality,
+                resize=ops.get("resize"),
+                keep_aspect=bool(ops.get("keep_aspect", True)),
+                rotate=int(ops.get("rotate", 0) or 0),
+                flip_h=bool(ops.get("flip_h", False)),
+                flip_v=bool(ops.get("flip_v", False)),
+                crop=ops.get("crop"),
+            )
         except Exception as exc:  # noqa: BLE001
             return 1, str(exc), False
         return 0, "", False
@@ -418,6 +427,35 @@ class QueueController(QObject):
         self._pump()
 
 
+class ProbeWorker(QThread):
+    """Probe media info in the background so adding many files never freezes the UI."""
+
+    probed = Signal(str, object)
+    finished_all = Signal()
+
+    def __init__(self, tools: FFmpegTools, jobs: list[Job], parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self.tools = tools
+        self.jobs = list(jobs)
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:  # noqa: D401
+        for job in self.jobs:
+            if self._cancel:
+                break
+            try:
+                info = self.tools.probe(job.input_path)
+            except Exception:
+                info = None
+            if self._cancel:
+                break
+            self.probed.emit(job.id, info)
+        self.finished_all.emit()
+
+
 class CallableWorker(QThread):
     """Runs an arbitrary callable(cancel_event) in a background thread."""
 
@@ -473,7 +511,8 @@ class AudioExportWorker(QThread):
         tools = self.tools
         has_video = bool(req.video_output_path and req.video_info)
         audio_final = req.audio_output_path
-        stage_codec = "flac" if has_video else req.audio_codec
+        stage_codec = (req.replace_audio_codec or "flac") if has_video else req.audio_codec
+        stage_ext = "m4a" if stage_codec == "alac" else stage_codec
         anchor = req.video_output_path if has_video else (audio_final or req.source_info.path)
         staging_parent = os.path.dirname(anchor) or "."
         staging = ""
@@ -481,8 +520,10 @@ class AudioExportWorker(QThread):
         try:
             os.makedirs(staging_parent, exist_ok=True)
             staging = tempfile.mkdtemp(prefix=".audio-export-", dir=staging_parent)
-            staged_audio = os.path.join(staging, f"audio.{stage_codec}")
-            staged_video = os.path.join(staging, "video.mkv")
+            staged_audio = os.path.join(staging, f"audio.{stage_ext}")
+            staged_video = os.path.join(
+                staging, "video." + os.path.splitext(req.video_output_path)[1].lstrip(".") if has_video else "video.mkv"
+            )
 
             self.status.emit("正在转换音频…")
             source_duration = audio_duration(req.source_info) or 0.0
@@ -511,7 +552,7 @@ class AudioExportWorker(QThread):
                 vid_duration = video_duration(req.video_info) or 0.0
                 args = build_replace_video_args(
                     tools, req.video_info.path, staged_audio, req.settings, req.video_info,
-                    staged_video, req.offset_ms, req.trim,
+                    staged_video, req.offset_ms, req.trim, audio_codec=stage_codec,
                 )
                 rc, tail, canceled = tools.run_with_progress(
                     args, vid_duration,
@@ -523,7 +564,9 @@ class AudioExportWorker(QThread):
                 if rc != 0:
                     raise AudioToolError(tail.strip()[-1800:] or f"FFmpeg 退出代码 {rc}。")
                 self.status.emit("正在核对成品视频与音轨…")
-                verify_replaced_video(tools, staged_video, req.settings, req.source_info, req.video_info)
+                verify_replaced_video(
+                    tools, staged_video, req.settings, req.source_info, req.video_info, audio_codec=stage_codec
+                )
                 verify_audio_decodes(tools, staged_video, self._cancel_event)
                 files.append((staged_video, req.video_output_path))
             else:

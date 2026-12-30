@@ -32,7 +32,7 @@ from widgets.merge_page import MergePage
 from widgets.other_page import OtherPage
 from widgets.settings_page import SettingsPage
 
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.2.0"
 
 
 class MainWindow(QMainWindow):
@@ -146,7 +146,7 @@ class MainWindow(QMainWindow):
         nav_items = (
             ("格式转换", "convert"),
             ("音频导出与换轨", "audio"),
-            ("合并与混流", "merge"),
+            ("混流与裁剪", "merge"),
             ("其他功能", "film"),
             ("设置", "settings"),
         )
@@ -183,9 +183,11 @@ class MainWindow(QMainWindow):
         self.other_page = OtherPage(self.tools, self.settings_store, theme=self.theme)
         self.gif_page = self.other_page.gif_page
         self.frame_page = self.other_page.frame_page
-        self.settings_page = SettingsPage(self.tools, self.settings_store, theme=self.theme)
+        self.settings_page = SettingsPage(self.tools, self.settings_store, self.preset_store, theme=self.theme)
         self.settings_page.themeChanged.connect(self._apply_theme)
         self.settings_page.toolsChanged.connect(self._on_tools_changed)
+        self.settings_page.presetsChanged.connect(self.convert_page.panel.refresh_presets)
+        self.settings_page.layoutReset.connect(self._reset_layout)
 
         for page in (
             self.convert_page,
@@ -219,6 +221,11 @@ class MainWindow(QMainWindow):
 
     def _on_tools_changed(self) -> None:
         self.convert_page.panel.refresh_capabilities()
+
+    def _reset_layout(self) -> None:
+        self.convert_page.reset_layout()
+        if not self.isMaximized():
+            self.resize(1480, 880)
 
     def _warn_missing_ffmpeg(self) -> None:
         if not self.tools.is_ready:

@@ -105,6 +105,7 @@ QPushButton[nav="true"] {
 }
 QPushButton[nav="true"]:hover { background: $surface; color: $text; }
 QPushButton[nav="true"]:checked { background: $accent_soft; color: $accent; font-weight: 600; }
+QPushButton[nav="true"]:focus { border: none; }
 
 /* ---------- typography ---------- */
 QLabel[role="pageTitle"] { font-size: 20px; font-weight: 700; color: $text; }
@@ -126,6 +127,7 @@ QPushButton {
     padding: 7px 14px; color: $text;
 }
 QPushButton:hover { background: $surface_hover; }
+QPushButton:focus { border: 1px solid $accent; }
 QPushButton:pressed { background: $border; }
 QPushButton:disabled { color: $text_muted; background: $surface2; border-color: $border_soft; }
 
@@ -159,6 +161,7 @@ QPushButton[segment="true"] {
 }
 QPushButton[segment="true"]:hover { color: $text; }
 QPushButton[segment="true"]:checked { background: $accent_soft; color: $accent; font-weight: 600; }
+QPushButton[segment="true"]:focus { border: none; }
 QFrame[segmentBar="true"] { background: $surface2; border: 1px solid $border_soft; border-radius: 10px; }
 
 QToolButton { background: transparent; border: none; border-radius: 6px; padding: 4px; }
@@ -189,6 +192,7 @@ QCheckBox { spacing: 8px; color: $text; }
 QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid $border; background: $input_bg; }
 QCheckBox::indicator:hover { border-color: $accent; }
 QCheckBox::indicator:checked { background: $accent; border-color: $accent; image: url("$check_icon"); }
+QCheckBox:focus::indicator { border: 1px solid $accent; }
 QCheckBox:disabled { color: $text_muted; }
 
 QSlider::groove:horizontal { height: 4px; background: $surface2; border-radius: 2px; }

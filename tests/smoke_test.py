@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import array
+import io
+import math
 import os
 import shutil
 import sys
@@ -21,6 +24,7 @@ from PIL import Image  # noqa: E402
 
 from audio_tools import (  # noqa: E402
     AudioToolError,
+    _run_capture as audio_run_capture,
     audio_duration,
     build_audio_export_args,
     build_replace_video_args,
@@ -42,6 +46,8 @@ from command_builder import (  # noqa: E402
     plan_merge_audio,
     plan_merge_video,
     plan_mux,
+    plan_split_audio_only,
+    plan_split_video_only,
     resolve_output_path,
 )
 from ffmpeg_tools import FFmpegTools  # noqa: E402
@@ -50,6 +56,15 @@ from make_samples import make_samples  # noqa: E402
 from models import ConvertOptions  # noqa: E402
 from presets import PresetStore, find_built_in, preset_options  # noqa: E402
 from settings_store import SettingsStore  # noqa: E402
+from trim_tools import (  # noqa: E402
+    AudioTrimOptions,
+    compute_waveform,
+    extract_frame_png,
+    make_audio_preview_wav,
+    plan_trim_audio,
+    plan_trim_video,
+    sanitize_filename,
+)
 
 TMP_DIR = TESTS_DIR / "tmp"
 SAMPLES_DIR = TMP_DIR / "samples"
@@ -75,8 +90,17 @@ class Smoke:
 
 def run_plan(tools: FFmpegTools, plan) -> tuple[int, str, bool]:
     if plan.kind == "image":
+        ops = plan.extra.get("image_transform") or {}
         try:
-            convert_image(plan.input_path, plan.actual_output_path, plan.image_format, plan.image_quality)
+            convert_image(
+                plan.input_path, plan.actual_output_path, plan.image_format, plan.image_quality,
+                resize=ops.get("resize"),
+                keep_aspect=bool(ops.get("keep_aspect", True)),
+                rotate=int(ops.get("rotate", 0) or 0),
+                flip_h=bool(ops.get("flip_h", False)),
+                flip_v=bool(ops.get("flip_v", False)),
+                crop=ops.get("crop"),
+            )
         except Exception as exc:  # noqa: BLE001
             return 1, str(exc), False
         return 0, "", False
@@ -395,6 +419,56 @@ def main() -> int:
         )
         s.check("replaced video duration ~3s", abs((info_base.duration or 0) - 3.0) < 0.5, str(info_base.duration))
 
+    # replace video into MP4 container with ALAC 48kHz/24bit
+    alac_dir = TMP_DIR / "work_alac"
+    alac_dir.mkdir(parents=True, exist_ok=True)
+    alac_audio = str(alac_dir / "audio.m4a")
+    args = build_audio_export_args(tools, samples["hot"], replace_settings, 0.0, "alac", alac_audio)
+    rc, tail, _ = tools.run_with_progress(args, audio_duration(info_hot) or 0.0, lambda *a: None)
+    ok = rc == 0 and os.path.isfile(alac_audio)
+    if ok:
+        verify_audio_output(tools, alac_audio, replace_settings, info_hot, "alac")
+        mp4_out = str(audio_dir / "soft_alac.mp4")
+        args = build_replace_video_args(
+            tools, sub_video, alac_audio, replace_settings, info_sub_video, mp4_out, 0, False, audio_codec="alac",
+        )
+        rc2, tail2, _ = tools.run_with_progress(args, video_duration(info_sub_video) or 0.0, lambda *a: None)
+        if rc2 == 0 and os.path.isfile(mp4_out):
+            verify_replaced_video(tools, mp4_out, replace_settings, info_hot, info_sub_video, audio_codec="alac")
+            verify_audio_decodes(tools, mp4_out)
+            info_alac = tools.probe(mp4_out)
+            alac_stream = find_audio_stream(info_alac) or {}
+            s.check(
+                "replace video to MP4 with ALAC 48kHz/24bit",
+                info_alac.video_codec == "h264" and info_alac.audio_codec == "alac"
+                and int(alac_stream.get("sample_rate") or 0) == 48000 and stream_bit_depth(alac_stream) == 24,
+                f"{info_alac.video_codec}/{info_alac.audio_codec}/{alac_stream.get('sample_rate')}/bits={stream_bit_depth(alac_stream)}",
+            )
+        else:
+            s.check("replace video to MP4 with ALAC 48kHz/24bit", False, tail2[-200:])
+    else:
+        s.check("replace video to MP4 with ALAC 48kHz/24bit", False, tail[-200:])
+
+    # mux preserves subtitles/metadata of the video when keep_extra is on
+    info_mp3_mux = tools.probe(samples["mp3"])
+    plan = plan_mux(
+        sub_video, samples["mp3"], out_path("t_mux_preserve.mkv"), "mkv", "aac", 192,
+        tools, info_sub_video, info_mp3_mux, str(TMP_DIR / "work"), keep_extra=True, trim_to_video=True,
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    ok = rc == 0 and os.path.isfile(out_path("t_mux_preserve.mkv"))
+    if ok:
+        info_mp = tools.probe(out_path("t_mux_preserve.mkv"))
+        subs_mp = [st for st in (info_mp.raw.get("streams") or []) if st.get("codec_type") == "subtitle"]
+        s.check(
+            "mux keeps original subtitles (keep_extra)",
+            len(subs_mp) >= 1 and info_mp.video_codec == "h264" and info_mp.audio_codec == "aac"
+            and abs((info_mp.duration or 0) - 3.0) < 0.5,
+            f"subs={len(subs_mp)} {info_mp.video_codec}/{info_mp.audio_codec}/{info_mp.duration}",
+        )
+    else:
+        s.check("mux keeps original subtitles (keep_extra)", False, tail[-200:])
+
     ok_delay, msg_delay, vid_delay, _ = run_replace("delay500", 500, False)
     if ok_delay:
         info_delay = tools.probe(vid_delay)
@@ -434,6 +508,160 @@ def main() -> int:
     if ok:
         with Image.open(out_path("t_pic.webp")) as im:
             s.check("png -> webp params", im.format == "WEBP" and im.size == (640, 480), f"{im.format} {im.size}")
+
+    # 15a) mux enhanced audio options, trim pages core, image transforms, gif params
+    print("-- mux options / trim / image transform tests --")
+    mux_opts = ConvertOptions(volume_db=-6.0, fade_in_s=0.2, fade_out_s=0.2, sample_rate="44100", channels="mono", loudnorm=False)
+    plan = plan_mux(
+        samples["mkv"], samples["wav"], out_path("t_mux_opts.mp4"), "mp4", "aac", 128,
+        tools, info_mkv, info_wav, str(TMP_DIR / "work"),
+        audio_options=mux_opts, offset_ms=200, trim_to_video=True, keep_extra=False,
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(out_path("t_mux_opts.mp4")):
+        info_mo = tools.probe(out_path("t_mux_opts.mp4"))
+        s.check(
+            "mux audio options (mono/44100/offset/volume/fades)",
+            info_mo.audio_codec == "aac" and info_mo.sample_rate == 44100 and info_mo.channels == 1
+            and abs((info_mo.duration or 0) - 3.0) < 0.5,
+            f"{info_mo.audio_codec}/{info_mo.sample_rate}/{info_mo.channels}/dur={info_mo.duration}",
+        )
+    else:
+        s.check("mux audio options (mono/44100/offset/volume/fades)", False, tail[-200:])
+
+    # split video source into separate video-only / audio-only files
+    split_video_out = out_path("t_split_video.mp4")
+    plan = plan_split_video_only(samples["mkv"], split_video_out, "mp4", tools, info_mkv)
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(split_video_out):
+        info_sv = tools.probe(split_video_out)
+        s.check(
+            "split video only (no audio track)",
+            info_sv.has_video and not info_sv.has_audio and info_sv.video_codec == "h264"
+            and abs((info_sv.duration or 0) - 3.0) < 0.5,
+            f"v={info_sv.has_video} a={info_sv.has_audio} {info_sv.video_codec}/{info_sv.duration}",
+        )
+    else:
+        s.check("split video only (no audio track)", False, tail[-200:])
+
+    split_audio_out = out_path("t_split_audio.mp3")
+    plan = plan_split_audio_only(
+        samples["mkv"], split_audio_out, "mp3",
+        ConvertOptions(audio_bitrate_kbps=128, sample_rate="44100", channels="stereo"),
+        tools, info_mkv,
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(split_audio_out):
+        info_sa = tools.probe(split_audio_out)
+        s.check(
+            "split audio only (mp3 / 44100 / stereo, no video)",
+            info_sa.has_audio and not info_sa.has_video and info_sa.audio_codec == "mp3"
+            and info_sa.sample_rate == 44100 and info_sa.channels == 2
+            and abs((info_sa.duration or 0) - 3.0) < 0.5,
+            f"a={info_sa.has_audio} v={info_sa.has_video} {info_sa.audio_codec}/{info_sa.sample_rate}/{info_sa.channels}/{info_sa.duration}",
+        )
+    else:
+        s.check("split audio only (mp3 / 44100 / stereo, no video)", False, tail[-200:])
+
+    tv_out = out_path("t_trim_video.mp4")
+    plan = plan_trim_video(samples["mkv"], tv_out, 0.5, 1.5, "mp4", "balanced", tools, info_mkv, str(TMP_DIR / "work"))
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(tv_out):
+        info_tv = tools.probe(tv_out)
+        s.check(
+            "video trim plan (0.5s-1.5s -> ~1s)",
+            abs((info_tv.duration or 0) - 1.0) < 0.35 and info_tv.video_codec == "h264" and info_tv.audio_codec == "aac",
+            f"{info_tv.duration}/{info_tv.video_codec}/{info_tv.audio_codec}",
+        )
+    else:
+        s.check("video trim plan (0.5s-1.5s -> ~1s)", False, tail[-200:])
+
+    raw_frame = extract_frame_png(tools, samples["mkv"], 1.0, width=320)
+    frame_ok = False
+    if raw_frame:
+        with Image.open(io.BytesIO(raw_frame)) as png:
+            frame_ok = png.format == "PNG" and png.width <= 320
+    s.check("video trim frame extraction preview", frame_ok)
+
+    env, wave_dur = compute_waveform(tools, samples["hot"], buckets=200)
+    s.check(
+        "audio waveform envelope",
+        len(env) == 200 and abs(wave_dur - 3.0) < 0.5 and bool(env) and max(env) > 0.95,
+        f"len={len(env)} dur={wave_dur} max={max(env) if env else 0}",
+    )
+
+    trim_audio_out = out_path("t_trim_audio.wav")
+    mute_regions = [(1.4, 1.8)]
+    plan = plan_trim_audio(
+        samples["hot"], trim_audio_out, 1.0, 2.0, mute_regions,
+        AudioTrimOptions(target_format="wav"), tools, info_hot, str(TMP_DIR / "work"),
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    ok = rc == 0 and os.path.isfile(trim_audio_out)
+    s.check("audio trim + mute region plan (1.0-2.0s, mute 1.4-1.8s)", ok, tail[-200:])
+    if ok:
+        info_ta = tools.probe(trim_audio_out)
+        s.check(
+            "audio trim output ~1s wav",
+            abs((info_ta.duration or 0) - 1.0) < 0.35 and info_ta.audio_codec == "pcm_s16le",
+            f"{info_ta.duration}/{info_ta.audio_codec}",
+        )
+        _rc_d, raw_d, _err_d = audio_run_capture(
+            tools,
+            [tools.ffmpeg_path, "-v", "error", "-i", trim_audio_out, "-ac", "1", "-ar", "8000", "-f", "f32le", "pipe:1"],
+            binary=True,
+        )
+        arr = array.array("f")
+        arr.frombytes(raw_d[: (len(raw_d) // 4) * 4])
+        loud_seg = arr[400:2400]
+        muted_seg = arr[3600:6000]
+        loud_rms = math.sqrt(sum(v * v for v in loud_seg) / max(1, len(loud_seg)))
+        muted_rms = math.sqrt(sum(v * v for v in muted_seg) / max(1, len(muted_seg)))
+        s.check("muted region is silent", loud_rms > 0.05 and muted_rms < 0.002, f"loud={loud_rms:.4f} muted={muted_rms:.4f}")
+
+    preview_wav = out_path("t_audition_preview.wav")
+    make_audio_preview_wav(tools, samples["hot"], 1.0, 2.0, mute_regions, preview_wav)
+    s.check("audio audition preview wav", os.path.isfile(preview_wav) and os.path.getsize(preview_wav) > 1000)
+
+    s.check(
+        "filename sanitize",
+        sanitize_filename('a<b>:c?.mp4', 'x') == 'a_b__c_.mp4' and sanitize_filename('   ', 'x') == 'x',
+        sanitize_filename('a<b>:c?.mp4', 'x'),
+    )
+
+    img_ops_opts = make_opts(
+        target_format="jpg", image_quality=45, image_resize_mode="custom",
+        image_width=320, image_height=240, image_keep_aspect=True, rotate=90, flip_h=True,
+    )
+    io_dest = out_path("t_img_ops.jpg")
+    info_png_for_ops = tools.probe(samples["png"])
+    plan = plan_convert(samples["png"], img_ops_opts, info_png_for_ops, tools, str(TMP_DIR / "work"), output_path=io_dest)
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(io_dest):
+        with Image.open(io_dest) as im:
+            s.check("image options (resize 320x240 + rotate 90 + flip -> 240x320)", im.size == (240, 320), str(im.size))
+    else:
+        s.check("image options (resize/rotate/flip)", False, tail[-200:])
+
+    crop_dest = out_path("t_img_crop.png")
+    crop_opts = make_opts(target_format="png", crop_w=200, crop_h=100, crop_x=10, crop_y=20)
+    plan = plan_convert(samples["png"], crop_opts, info_png_for_ops, tools, str(TMP_DIR / "work"), output_path=crop_dest)
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(crop_dest):
+        with Image.open(crop_dest) as im:
+            s.check("image crop option (200x100)", im.size == (200, 100), str(im.size))
+    else:
+        s.check("image crop option (200x100)", False, tail[-200:])
+
+    gif_params_out = out_path("t_gif_params.gif")
+    plan = plan_gif(samples["mkv"], gif_params_out, 0.0, 1.0, 10, 320, True, tools, info_mkv, colors=64, dither="bayer")
+    rc, tail, _ = run_plan(tools, plan)
+    cmd_ok = any("max_colors=64" in a for a in plan.args) and any("dither=bayer" in a for a in plan.args)
+    if rc == 0 and os.path.isfile(gif_params_out):
+        with Image.open(gif_params_out) as gif_chk:
+            s.check("gif palette colors + dither options", cmd_ok and gif_chk.is_animated, f"cmd={cmd_ok}")
+    else:
+        s.check("gif palette colors + dither options", False, tail[-200:])
 
     # 15b) extended formats (search/dropdown extras)
     print("-- extended format tests --")
@@ -602,6 +830,79 @@ def main() -> int:
     else:
         s.check("mux: audio shorter than video keeps picture length", False, tail[-200:])
 
+    # 15d) merge/mux support expanded formats (auto copy or re-encode with target defaults)
+    info_mkv2_local = tools.probe(samples["mkv2"])
+    info_wav_short_local = tools.probe(samples["wav2"])
+    plan = plan_mux(
+        samples["mkv2"], samples["wav2"], out_path("t_mux_ext.ts"), "ts", "aac", 192,
+        tools, info_mkv2_local, info_wav_short_local, str(TMP_DIR / "work"),
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(out_path("t_mux_ext.ts")):
+        info_ext = tools.probe(out_path("t_mux_ext.ts"))
+        s.check(
+            "mux to TS keeps h264/aac copy",
+            info_ext.video_codec == "h264" and info_ext.audio_codec == "aac" and abs((info_ext.duration or 0) - 2.0) < 0.5,
+            f"{info_ext.video_codec}/{info_ext.audio_codec}/{info_ext.duration}",
+        )
+    else:
+        s.check("mux to TS keeps h264/aac copy", False, tail[-200:])
+
+    plan = plan_mux(
+        samples["mkv2"], samples["wav2"], out_path("t_mux_ext.webm"), "webm", "auto", 192,
+        tools, info_mkv2_local, info_wav_short_local, str(TMP_DIR / "work"),
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(out_path("t_mux_ext.webm")):
+        info_ext = tools.probe(out_path("t_mux_ext.webm"))
+        s.check(
+            "mux to WEBM auto re-encodes picture (VP9) + Opus audio",
+            info_ext.video_codec == "vp9" and info_ext.audio_codec == "opus" and abs((info_ext.duration or 0) - 2.0) < 0.5,
+            f"{info_ext.video_codec}/{info_ext.audio_codec}/{info_ext.duration}",
+        )
+    else:
+        s.check("mux to WEBM auto re-encodes picture (VP9) + Opus audio", False, tail[-200:])
+
+    plan = plan_merge_video(
+        [samples["mkv2"], samples["mkv2"]], out_path("t_merge_ext.ogv"), True, tools,
+        [info_mkv2_local, info_mkv2_local], str(TMP_DIR / "work"), target_format="ogv",
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(out_path("t_merge_ext.ogv")):
+        info_ext = tools.probe(out_path("t_merge_ext.ogv"))
+        s.check(
+            "video merge re-encode to OGV uses Theora/Vorbis defaults",
+            info_ext.video_codec == "theora" and info_ext.audio_codec == "vorbis" and abs((info_ext.duration or 0) - 4.0) < 0.8,
+            f"{info_ext.video_codec}/{info_ext.audio_codec}/{info_ext.duration}",
+        )
+    else:
+        s.check("video merge re-encode to OGV uses Theora/Vorbis defaults", False, tail[-200:])
+
+    rejected = False
+    try:
+        plan_merge_video(
+            [samples["mkv2"], samples["mkv2"]], out_path("t_merge_bad.webm"), False, tools,
+            [info_mkv2_local, info_mkv2_local], str(TMP_DIR / "work"), target_format="webm",
+        )
+    except ValueError:
+        rejected = True
+    s.check("video merge copy rejects incompatible target container (WEBM)", rejected)
+
+    plan = plan_merge_audio(
+        [samples["wav"], samples["wav2"]], out_path("t_merge_audio_ext.flac"), "flac",
+        ConvertOptions(), tools, [info_wav_local, info_wav_short_local],
+    )
+    rc, tail, _ = run_plan(tools, plan)
+    if rc == 0 and os.path.isfile(out_path("t_merge_audio_ext.flac")):
+        info_ext = tools.probe(out_path("t_merge_audio_ext.flac"))
+        s.check(
+            "audio merge to FLAC",
+            info_ext.audio_codec == "flac" and abs((info_ext.duration or 0) - 5.0) < 0.6,
+            f"{info_ext.audio_codec}/{info_ext.duration}",
+        )
+    else:
+        s.check("audio merge to FLAC", False, tail[-200:])
+
     # 16) validation errors
     def expect_value_error(fn) -> bool:
         try:
@@ -646,6 +947,17 @@ def main() -> int:
     loaded = pstore2.get("我的预设")
     s.check("user preset persisted", loaded is not None and loaded.get("target_format") == "mkv" and loaded.get("crf") == 20)
     s.check("user preset delete", pstore2.delete_user_preset("我的预设") and PresetStore(store_dir).get("我的预设") is None)
+    pstore.save_user_preset("导出测试", make_opts(target_format="ogg"))
+    export_path = str(TMP_DIR / "presets_export.json")
+    exported = pstore.export_to_file(export_path)
+    pstore_import = PresetStore(str(TMP_DIR / "store_import"))
+    imported = pstore_import.import_from_file(export_path)
+    imported_opts = pstore_import.get("导出测试")
+    s.check(
+        "preset export/import JSON",
+        exported >= 1 and imported >= 1 and imported_opts is not None and imported_opts.get("target_format") == "ogg",
+        f"exported={exported} imported={imported}",
+    )
     sstore = SettingsStore(store_dir)
     sstore.set("theme", "light")
     sstore.set("concurrency", 2)

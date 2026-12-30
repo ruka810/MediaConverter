@@ -67,8 +67,19 @@ def render_text_watermark(
     img.save(out_path, "PNG")
 
 
-def convert_image(src: str, dst: str, fmt_key: str, quality: int = 85) -> None:
-    """Convert an image file to jpg/png/webp/bmp/tiff/ico using Pillow."""
+def convert_image(
+    src: str,
+    dst: str,
+    fmt_key: str,
+    quality: int = 85,
+    resize: Optional[tuple[int, int]] = None,
+    keep_aspect: bool = True,
+    rotate: int = 0,
+    flip_h: bool = False,
+    flip_v: bool = False,
+    crop: Optional[tuple[int, int, int, int]] = None,
+) -> None:
+    """Convert an image file to jpg/png/webp/bmp/tiff/ico using Pillow (with optional transforms)."""
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     fmt_key = (fmt_key or "").lower()
     if fmt_key == "img_gif":
@@ -78,6 +89,34 @@ def convert_image(src: str, dst: str, fmt_key: str, quality: int = 85) -> None:
     with Image.open(src) as opened:
         img = ImageOps.exif_transpose(opened)
         try:
+            if crop:
+                cw, ch, cx, cy = (int(v) for v in crop)
+                if cw > 0 and ch > 0:
+                    cx = max(0, cx)
+                    cy = max(0, cy)
+                    box = (cx, cy, min(img.width, cx + cw), min(img.height, cy + ch))
+                    if box[2] > box[0] and box[3] > box[1]:
+                        img = img.crop(box)
+            if resize and resize[0] > 0 and resize[1] > 0:
+                tw, th = int(resize[0]), int(resize[1])
+                if keep_aspect:
+                    scale = min(tw / max(1, img.width), th / max(1, img.height))
+                    nw = max(1, int(round(img.width * scale)))
+                    nh = max(1, int(round(img.height * scale)))
+                    img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                else:
+                    img = img.resize((tw, th), Image.Resampling.LANCZOS)
+            rot = int(rotate or 0) % 360
+            if rot == 90:
+                img = img.transpose(Image.Transpose.ROTATE_270)
+            elif rot == 180:
+                img = img.transpose(Image.Transpose.ROTATE_180)
+            elif rot == 270:
+                img = img.transpose(Image.Transpose.ROTATE_90)
+            if flip_h:
+                img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            if flip_v:
+                img = img.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
             if fmt_key == "jpg":
                 if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
                     background = Image.new("RGB", img.size, (255, 255, 255))

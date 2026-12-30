@@ -30,6 +30,12 @@ from icons import apply_icon
 class ComboBox(QComboBox):
     """ComboBox that ignores mouse wheel so scrolling a page never changes options."""
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # Long item descriptions must not force wide layouts; elide visually, keep full width in popup.
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+
     def wheelEvent(self, event) -> None:  # noqa: N802
         event.ignore()
 

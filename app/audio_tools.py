@@ -82,6 +82,13 @@ class ResampleSettings:
     def encoder_args(self, codec: str) -> list[str]:
         if codec == "wav":
             return ["-c:a", f"pcm_s{self.bits}le", "-sample_fmt", self.sample_format]
+        if codec == "alac":
+            return ["-c:a", "alac", "-sample_fmt", "s32p", "-bits_per_raw_sample", str(self.bits)]
+        if codec == "wavpack":
+            return [
+                "-c:a", "wavpack", "-sample_fmt", "s16p" if self.bits == 16 else "s32p",
+                "-bits_per_raw_sample", str(self.bits),
+            ]
         return [
             "-c:a", "flac",
             "-sample_fmt", self.sample_format,
@@ -145,6 +152,7 @@ class AudioExportRequest:
     video_output_path: Optional[str] = None
     offset_ms: int = 0
     trim: bool = False
+    replace_audio_codec: str = "flac"  # "flac" for MKV container, "alac" for MP4 container
 
 
 # ---------------------------------------------------------------------- probe helpers
@@ -575,6 +583,7 @@ def build_replace_video_args(
     output_path: str,
     offset_ms: int,
     trim: bool,
+    audio_codec: str = "flac",
 ) -> list[str]:
     rate = settings.rate
     offset_frames = round(offset_ms * rate / 1000.0)
@@ -590,7 +599,7 @@ def build_replace_video_args(
             adjust.append(f"atrim=end_sample={round(duration * rate)}")
 
     if adjust:
-        encode_audio = ["-af", ",".join(adjust), *settings.encoder_args("flac")]
+        encode_audio = ["-af", ",".join(adjust), *settings.encoder_args(audio_codec)]
     else:
         encode_audio = ["-c:a", "copy"]
 
@@ -610,8 +619,14 @@ def build_replace_video_args(
         "-c:v", "copy",
         "-c:t", "copy",
     ]
+    target_ext = os.path.splitext(output_path)[1].lower()
+    mp4_like = target_ext in (".mp4", ".m4v", ".mov", ".3gp")
     for index, subtitle in enumerate(subtitle_streams(video_info)):
-        if subtitle.get("codec_name") == "mov_text":
+        codec_name = subtitle.get("codec_name")
+        if mp4_like:
+            if codec_name in ("mov_text", "subrip", "ass", "ssa", "text"):
+                args.extend([f"-c:s:{index}", "mov_text"])
+        elif codec_name == "mov_text":
             args.extend([f"-c:s:{index}", "srt"])
     args.extend(encode_audio)
     args.extend(["-disposition:a:0", "default", output_path])
@@ -622,7 +637,9 @@ def build_replace_video_args(
 
 
 def expected_audio_codec(settings: ResampleSettings, codec: str) -> str:
-    return "flac" if codec == "flac" else f"pcm_s{settings.bits}le"
+    if codec in ("flac", "alac", "wavpack"):
+        return codec
+    return f"pcm_s{settings.bits}le"
 
 
 def _check_audio_stream(stream: Optional[dict], settings: ResampleSettings, source_info: MediaInfo, codec: str) -> None:
@@ -650,13 +667,14 @@ def verify_replaced_video(
     settings: ResampleSettings,
     source_info: MediaInfo,
     video_info: MediaInfo,
+    audio_codec: str = "flac",
 ) -> MediaInfo:
     info = tools.probe(path)
     produced = find_video_stream(info)
     original = find_video_stream(video_info) or {}
     if not produced or any(produced.get(f) != original.get(f) for f in ("codec_name", "width", "height")):
         raise AudioToolError("成品画面流缺失或规格发生变化。")
-    _check_audio_stream(find_audio_stream(info), settings, source_info, "flac")
+    _check_audio_stream(find_audio_stream(info), settings, source_info, audio_codec)
     return info
 
 

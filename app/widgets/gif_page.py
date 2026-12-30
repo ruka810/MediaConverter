@@ -96,6 +96,20 @@ class GifPage(QWidget):
         self.width_row.setVisible(False)
         card.body().addWidget(self.width_row)
 
+        self.colors_spin = SpinBox()
+        self.colors_spin.setRange(16, 256)
+        self.colors_spin.setSingleStep(16)
+        self.colors_spin.setValue(256)
+        self.colors_spin.setSuffix(" 色")
+        self.colors_spin.setToolTip("调色板颜色数量：越少文件越小，画质略降（推荐 128–256）")
+        card.body().addWidget(field_row("颜色数", self.colors_spin))
+
+        self.dither_combo = ComboBox()
+        self.dither_combo.addItem("高质量（sierra2_4a）", "sierra2_4a")
+        self.dither_combo.addItem("有序抖动（bayer，体积更小）", "bayer")
+        self.dither_combo.addItem("无抖动", "none")
+        card.body().addWidget(field_row("抖动方式", self.dither_combo))
+
         self.loop_check = QCheckBox("无限循环播放")
         self.loop_check.setChecked(True)
         card.body().addWidget(self.loop_check)
@@ -185,6 +199,8 @@ class GifPage(QWidget):
 
         fps_value = int(self.fps_spin.value())
         loop_infinite = bool(self.loop_check.isChecked())
+        colors_value = int(self.colors_spin.value())
+        dither_value = str(self.dither_combo.currentData() or "sierra2_4a")
         temp_dir = str(ensure_temp_dir() / f"gif_{uuid.uuid4().hex[:8]}")
         plans = []
         for path in paths:
@@ -203,7 +219,10 @@ class GifPage(QWidget):
                 candidate = os.path.join(out_dir, f"{stem} ({idx}).gif")
                 idx += 1
             resolved_width = width if width > 0 else (info.width or 480)
-            plan = plan_gif(path, candidate, start_s, duration_s, fps_value, resolved_width, loop_infinite, self.tools, info)
+            plan = plan_gif(
+                path, candidate, start_s, duration_s, fps_value, resolved_width, loop_infinite,
+                self.tools, info, colors=colors_value, dither=dither_value,
+            )
             plans.append(plan)
 
         self.runner.start(plans, "正在生成 GIF")

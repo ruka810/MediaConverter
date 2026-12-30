@@ -19,6 +19,7 @@ __pycache__/
 # Distribution / packaging
 build/
 dist/
+*.spec
 *.egg-info/
 MediaConverter-Source.zip
 *.zip

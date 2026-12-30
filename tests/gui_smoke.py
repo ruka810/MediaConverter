@@ -13,6 +13,7 @@ for p in (str(ROOT), str(ROOT / "app"), str(ROOT / "tests")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+from PIL import Image  # noqa: E402
 from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
 from PySide6.QtGui import QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
@@ -172,15 +173,16 @@ def main() -> int:
     check("左右与上下分区为可拖动分隔条",
           cp.body_splitter.count() == 2 and cp.left_splitter.count() == 2)
     before_sizes = list(cp.body_splitter.sizes())
-    cp.body_splitter.setSizes([420, 820])
-    pump(100)
+    alt_left = 760 if before_sizes[0] < 600 else 460
+    cp.body_splitter.setSizes([alt_left, max(alt_left + 100, sum(before_sizes) - alt_left)])
+    pump(120)
     after_sizes = list(cp.body_splitter.sizes())
-    check("拖动左右分隔条可调整宽度", after_sizes != before_sizes and after_sizes[0] < after_sizes[1],
+    check("拖动左右分隔条可调整宽度", after_sizes != before_sizes and after_sizes[0] > 0 and after_sizes[1] > 0,
           f"{before_sizes} -> {after_sizes}")
-    cp.body_splitter.setSizes([650, 600])
-    pump(100)
-    check("音视频图片各一个格式搜索框",
-          all(panel._format_combos[k].isEditable() and panel._format_combos[k].count() >= 15 for k in ("video", "audio", "image")),
+    cp.body_splitter.setSizes(before_sizes)
+    pump(80)
+    check("音视频图片各一个格式下拉框（点击选择，无需输入）",
+          all((not panel._format_combos[k].isEditable()) and panel._format_combos[k].count() >= 15 for k in ("video", "audio", "image")),
           str({k: panel._format_combos[k].count() for k in ("video", "audio", "image")}))
     check("输出格式与输出设置都在左侧分区",
           panel.left_dock.isAncestorOf(panel.out_dir_combo) and not panel.right_scroll.isAncestorOf(panel.out_dir_combo))
@@ -195,9 +197,13 @@ def main() -> int:
     cp.add_paths([mkvs])
     pump(150)
     check("添加转换任务", len(cp.controller.jobs) == 1 and cp.controller.jobs[0].status == JobStatus.WAITING)
-    check("队列下拉列表显示文件", cp.queue_combo.count() == 2 and "sample.mkv" in cp.queue_combo.itemText(1),
-          f"count={cp.queue_combo.count()}")
+    check("队列下拉列表显示文件与状态",
+          cp.queue_combo.count() == 2 and "sample.mkv" in cp.queue_combo.itemText(1) and "等待中" in cp.queue_combo.itemText(1),
+          f"count={cp.queue_combo.count()} text={cp.queue_combo.itemText(1) if cp.queue_combo.count() > 1 else ''}")
+    check("队列工具包含清空已完成按钮", hasattr(cp, "clear_done_btn") and cp.clear_done_btn.text() == "清空已完成")
     job = cp.controller.jobs[0]
+    ok_probe = wait_until(lambda: job.info is not None, timeout=8)
+    check("后台解析媒体信息", ok_probe, "媒体信息后台探测未完成")
 
     # bit depth + advanced resample availability follows lossless/lossy codec
     pick_format(panel, "audio", "flac")
@@ -238,13 +244,22 @@ def main() -> int:
     ok = wait_until(lambda: (not cp.controller.is_running()) and job.status in (JobStatus.DONE, JobStatus.FAILED), timeout=90)
     check("GUI 转换完成", ok and job.status == JobStatus.DONE, f"status={job.status} err={job.error[:200]}")
     check("GUI 转换输出存在", bool(job.output_path) and os.path.isfile(job.output_path), job.output_path)
+    check("队列下拉显示完成状态", "已完成" in cp.queue_combo.itemText(1), cp.queue_combo.itemText(1))
     pump(200)
     grab(window, "page_1_convert_done.png")
 
-    # ---- convert page: image target (PNG -> JPG)
+    # ---- convert page: image target (PNG -> JPG with quality + size + rotate)
     cp._clear_queue()
     pump(100)
     pick_format(panel, "image", "jpg")
+    pump(100)
+    check("图片目标显示质量与尺寸设置",
+          panel.image_quality_field.isVisible() and panel.image_size_field.isVisible())
+    panel.image_quality_spin.setValue(60)
+    panel.image_size_combo.setCurrentIndex(panel.image_size_combo.findData("custom"))
+    panel.image_w_spin.setValue(320)
+    panel.image_h_spin.setValue(240)
+    panel.rotate_combo.setCurrentIndex(panel.rotate_combo.findData("90"))
     pump(100)
     cp.add_paths([str(samples_dir / "pic.png")])
     pump(100)
@@ -255,6 +270,9 @@ def main() -> int:
         ok = wait_until(lambda: (not cp.controller.is_running()) and img_job.status in (JobStatus.DONE, JobStatus.FAILED), timeout=30)
         check("GUI 图片转换完成", ok and img_job.status == JobStatus.DONE and img_job.output_path.lower().endswith(".jpg")
               and os.path.isfile(img_job.output_path), f"status={img_job.status} err={img_job.error[:200]}")
+        if img_job.status == JobStatus.DONE and os.path.isfile(img_job.output_path):
+            with Image.open(img_job.output_path) as im_out:
+                check("GUI 图片缩放+旋转生效 (320x240 -> 旋转 240x320)", im_out.size == (240, 320), str(im_out.size))
     pick_format(panel, "video", "mp4")
     pump(100)
     cp._clear_queue()
@@ -339,27 +357,130 @@ def main() -> int:
     check("GUI 视频截帧", ok and os.path.isfile(frame_out), frame_out)
     grab(window, "page_4_frame_done.png")
 
-    # ---- Merge page: mux first (default), then video merge
+    # ---- Mix & trim page: mux first (default), video trim, audio trim
     mp = window.merge_page
     window.nav_buttons[2].setChecked(True)
     window.stack.setCurrentIndex(2)
     pump(150)
-    check("合并页默认音视频混流且排在最前",
+    check("混流与裁剪页默认音视频混流且分段顺序正确",
           mp.mode == "mux" and mp._mode_buttons["mux"].isChecked() and list(mp._mode_buttons) == ["mux", "video", "audio"],
           f"mode={mp.mode} order={list(mp._mode_buttons)}")
+    check("已移除视频/音频合并并换成视频裁剪/音频裁剪",
+          hasattr(mp, "video_trim_page") and hasattr(mp, "audio_trim_page")
+          and mp._mode_buttons["video"].text().strip() == "视频裁剪"
+          and mp._mode_buttons["audio"].text().strip() == "音频裁剪")
+    mux_ui = mp._mux_ui
+    check("混流输出格式覆盖全部视频格式", mux_ui["format"].count() == 17, str(mux_ui["format"].count()))
+    check("混流右侧参数增强完整",
+          all(k in mux_ui for k in ("sample_rate", "channels", "bit_depth", "volume", "loudnorm", "fade_in", "fade_out", "offset", "tail", "keep_extra", "collision")))
+    mux_ui["format"].setCurrentIndex(mux_ui["format"].findData("webm"))
+    pump(100)
+    codec_labels = [mux_ui["audio_codec"].itemText(i) for i in range(mux_ui["audio_codec"].count())]
+    check("混流音频编码随输出格式联动", any("Opus" in text for text in codec_labels), str(codec_labels))
+    mux_ui["format"].setCurrentIndex(mux_ui["format"].findData("mp4"))
+    pump(100)
+
+    # ---- mux page: split audio/video (video only / audio only / both)
+    split_check = mux_ui["split_check"]
+    split_mode = mux_ui["split_mode"]
+    split_audio_fmt = mux_ui["split_audio_format"]
+    check("混流页含分离音视频与三种保存内容",
+          split_check.text().startswith("分离音视频") and split_mode.count() == 3
+          and [split_mode.itemData(i) for i in range(3)] == ["video", "audio", "both"]
+          and split_audio_fmt.count() == 16)
+    split_check.setChecked(True)
+    pump(120)
+    check("分离模式禁用音频源并切换默认文件名",
+          (not mux_ui["audio_edit"].isEnabled()) and (not mux_ui["audio_codec"].isEnabled())
+          and mux_ui["name"].text() == "split")
+    split_mode.setCurrentIndex(split_mode.findData("both"))
+    pump(120)
+    check("分离音频格式选择显示", mux_ui["split_audio_row"].isVisible() and split_audio_fmt.isEnabled())
+    mux_ui["video_edit"].setText(mkvs)
+    set_custom_out(mux_ui["output"], str(GUI_OUT))
+    split_audio_fmt.setCurrentIndex(split_audio_fmt.findData("mp3"))
+    mux_ui["name"].setText("gui_split")
+    pump(100)
+    mp._start_mux()
+    split_video_out = GUI_OUT / "gui_split_video.mp4"
+    split_audio_out = GUI_OUT / "gui_split_audio.mp3"
+    ok = wait_until(lambda: (not mp.is_busy()) and os.path.isfile(split_video_out) and os.path.isfile(split_audio_out), timeout=60)
+    check("GUI 分离音视频（都保存）", ok, mp._mux_ui["bar"].status_label.text())
+    if ok:
+        info_sv = tools.probe(str(split_video_out))
+        info_sa = tools.probe(str(split_audio_out))
+        check("分离产物：视频文件无音轨、音频文件无画面",
+              info_sv.has_video and not info_sv.has_audio and info_sv.video_codec == "h264"
+              and info_sa.has_audio and not info_sa.has_video and info_sa.audio_codec == "mp3",
+              f"v={info_sv.video_codec}/a={info_sv.has_audio} | a={info_sa.audio_codec}/v={info_sa.has_video}")
+    pump(120)
+    grab(window, "page_3_merge_split_done.png")
+    split_check.setChecked(False)
+    pump(100)
+    mux_ui["name"].setText("muxed")
     grab(window, "page_3_merge_mux_default.png")
+
+    # ---- GUI video trim with preview timeline
     mp._switch_mode("video")
+    pump(120)
+    vt = mp.video_trim_page
+    set_custom_out(vt.output, str(GUI_OUT))
+    vt.name_edit.setText("gui_trim_video")
+    vt._load_video(mkvs)
+    pump(200)
+    wait_until(lambda: vt._frame_worker is None and vt.source_info is not None, timeout=10)
+    check("视频裁剪加载视频与预览", vt.source_info is not None and abs(vt.duration - 3.0) < 0.5 and vt.timeline.duration > 0,
+          f"dur={vt.duration}")
+    vt.start_spin.setValue(0.5)
+    vt.end_spin.setValue(1.5)
+    pump(120)
+    check("视频裁剪时间轴与时长联动",
+          abs(vt.timeline.start - 0.5) < 0.02 and abs(vt.timeline.end - 1.5) < 0.02
+          and "01.000" in vt.clip_duration_label.text(),
+          f"timeline={vt.timeline.start}-{vt.timeline.end} label={vt.clip_duration_label.text()}")
+    vt._start_trim()
+    trimmed_video = str(GUI_OUT / "gui_trim_video.mp4")
+    ok = wait_until(lambda: (not mp.is_busy()) and os.path.isfile(trimmed_video), timeout=90)
+    check("GUI 视频裁剪导出", ok and os.path.isfile(trimmed_video), vt.bar.status_label.text())
+    if os.path.isfile(trimmed_video):
+        info_tv = tools.probe(trimmed_video)
+        check("视频裁剪成品时长 ~1s", abs((info_tv.duration or 0) - 1.0) < 0.35 and info_tv.has_video, str(info_tv.duration))
+    pump(150)
+    grab(window, "page_3_video_trim_done.png")
+
+    # ---- GUI audio trim with waveform, mute region and trim-to-selection
+    mp._switch_mode("audio")
+    pump(120)
+    atp = mp.audio_trim_page
+    set_custom_out(atp.output, str(GUI_OUT))
+    atp.name_edit.setText("gui_trim_audio")
+    atp._load_audio(str(samples_dir / "hot.wav"))
+    pump(150)
+    ok = wait_until(lambda: atp._wave_worker is None and len(atp.envelope) > 100, timeout=15)
+    check("音频裁剪加载波形", ok and abs(atp.duration - 3.0) < 0.5, f"buckets={len(atp.envelope)} dur={atp.duration}")
+    atp.waveform.set_selection((1.0, 2.0))
+    atp._on_selection_changed(1.0, 2.0)
+    pump(60)
+    atp._mute_selection()
+    pump(60)
+    check("音频裁剪静音选区", len(atp.mute_regions) == 1, str(atp.mute_regions))
+    atp._trim_to_selection()
+    pump(80)
+    check("音频裁剪裁剪为选区",
+          abs(atp.trim_start - 1.0) < 0.02 and abs(atp.trim_end - 2.0) < 0.02 and len(atp.mute_regions) == 1,
+          f"{atp.trim_start}-{atp.trim_end}")
     pump(100)
-    v_ui = mp._video_ui
-    set_custom_out(v_ui["output"], str(GUI_OUT))
-    v_ui["files"].add_paths([mkvs, mkv2])
-    v_ui["name"].setText("gui_merged")
-    pump(100)
-    mp._start_video_merge()
-    merged_out = str(GUI_OUT / "gui_merged.mp4")
-    ok = wait_until(lambda: (not mp.is_busy()) and os.path.isfile(merged_out), timeout=60)
-    check("GUI 视频合并", ok and os.path.isfile(merged_out), merged_out)
-    grab(window, "page_2_merge_done.png")
+    grab(window, "page_3_audio_trim_selection.png")
+    atp._start_trim()
+    trimmed_audio = str(GUI_OUT / "gui_trim_audio.mp3")
+    ok = wait_until(lambda: (not mp.is_busy()) and os.path.isfile(trimmed_audio), timeout=60)
+    check("GUI 音频裁剪导出（含静音区间）", ok and os.path.isfile(trimmed_audio), atp.bar.status_label.text())
+    if os.path.isfile(trimmed_audio):
+        info_ta = tools.probe(trimmed_audio)
+        check("音频裁剪成品时长 ~1s", abs((info_ta.duration or 0) - 1.0) < 0.35 and info_ta.audio_codec == "mp3",
+              f"{info_ta.duration}/{info_ta.audio_codec}")
+    pump(150)
+    grab(window, "page_3_audio_trim_done.png")
 
     # ---- settings page reflects tools
     window.nav_buttons[4].setChecked(True)

@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -124,7 +125,11 @@ class FFmpegTools:
             candidates.append(p / "ffmpeg.exe" if p.is_dir() else p.with_name("ffmpeg.exe"))
         for d in KNOWN_FFMPEG_DIRS:
             candidates.append(d / "ffmpeg.exe")
-        project_bin = Path(__file__).resolve().parent.parent / "tools" / "ffmpeg" / "bin"
+        if getattr(sys, "frozen", False):
+            base_dir = Path(sys.executable).resolve().parent
+        else:
+            base_dir = Path(__file__).resolve().parent.parent
+        project_bin = base_dir / "tools" / "ffmpeg" / "bin"
         candidates.append(project_bin / "ffmpeg.exe")
         which = shutil.which("ffmpeg")
         if which:

@@ -9,10 +9,12 @@ from typing import Optional
 from PySide6.QtCore import QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -21,7 +23,8 @@ from command_builder import plan_frame
 from formats import VIDEO_EXTENSIONS
 from models import parse_time_to_seconds
 from paths import ensure_temp_dir
-from tasks import PlanRunController
+from tasks import CallableWorker, PlanRunController
+from trim_tools import extract_frame_png, sanitize_filename
 from widgets.common import Card, ComboBox, Divider, OutputDirRow, Slider, SpinBox, TaskControlBar, field_row, repolish
 from widgets.file_list import FileQueueList
 
@@ -91,6 +94,15 @@ class FramePage(QWidget):
         q_lay.addWidget(self.quality_label)
         self.quality_row = field_row("JPG 质量", quality_widget)
         card.body().addWidget(self.quality_row)
+
+        self.prefix_edit = QLineEdit("")
+        self.prefix_edit.setPlaceholderText("可选：文件名前缀，如 shot_（输出：前缀+原名_时间.png）")
+        card.body().addWidget(field_row("文件名前缀", self.prefix_edit))
+
+        self.preview_btn = QPushButton("预览首帧")
+        self.preview_btn.setToolTip("用队列中第一个视频和第一个时间点预览截取画面")
+        self.preview_btn.clicked.connect(self._preview_frame)
+        card.body().addWidget(self.preview_btn)
 
         self.output = OutputDirRow(theme)
         card.body().addWidget(self.output)
@@ -189,7 +201,9 @@ class FramePage(QWidget):
             if not info.has_video:
                 QMessageBox.warning(self, "视频截帧", f"文件不包含视频画面：{os.path.basename(path)}")
                 return
-            stem = os.path.splitext(os.path.basename(path))[0]
+            prefix = self.prefix_edit.text().strip()
+            raw_stem = os.path.splitext(os.path.basename(path))[0]
+            stem = sanitize_filename(f"{prefix}{raw_stem}", raw_stem)
             for t in times:
                 tag = f"{int(t)}s" if abs(t - int(t)) < 1e-6 else f"{t:.2f}".rstrip("0").rstrip(".") + "s"
                 candidate = os.path.join(out_dir, f"{stem}_{tag}.{image_format}")
@@ -199,6 +213,62 @@ class FramePage(QWidget):
                     idx += 1
                 plans.append(plan_frame(path, t, candidate, image_format, self.tools, quality))
         self.runner.start(plans, "正在截帧")
+
+    def _preview_frame(self) -> None:
+        paths = self.files.paths()
+        if not paths:
+            QMessageBox.information(self, "视频截帧", "请先添加至少一个视频文件。")
+            return
+        times = self._parse_times()
+        if times is None:
+            QMessageBox.warning(self, "视频截帧", "时间点格式无效，请输入秒数或 HH:MM:SS。")
+            return
+        self.preview_btn.setEnabled(False)
+        t = times[0]
+        path = paths[0]
+        worker = CallableWorker(lambda ev: extract_frame_png(self.tools, path, t, width=720))
+        worker.succeeded.connect(self._on_preview_loaded)
+        worker.failed.connect(lambda _m: self._on_preview_failed())
+        worker.canceled.connect(self._on_preview_failed)
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_failed(self) -> None:
+        worker = getattr(self, "_preview_worker", None)
+        self._preview_worker = None
+        if worker is not None:
+            worker.wait(300)
+            worker.deleteLater()
+        self.preview_btn.setEnabled(True)
+        QMessageBox.warning(self, "视频截帧", "无法生成预览画面。")
+
+    def _on_preview_loaded(self, raw) -> None:
+        worker = getattr(self, "_preview_worker", None)
+        self._preview_worker = None
+        if worker is not None:
+            worker.wait(300)
+            worker.deleteLater()
+        self.preview_btn.setEnabled(True)
+        if not raw:
+            QMessageBox.warning(self, "视频截帧", "无法生成预览画面。")
+            return
+        from PySide6.QtGui import QPixmap
+        pix = QPixmap()
+        if not pix.loadFromData(raw):
+            QMessageBox.warning(self, "视频截帧", "预览图片解码失败。")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("截帧预览")
+        lay = QVBoxLayout(dialog)
+        label = QLabel()
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setPixmap(pix.scaled(720, 480, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+        lay.addWidget(label)
+        close_btn = QPushButton("关闭")
+        close_btn.setProperty("role", "primary")
+        close_btn.clicked.connect(dialog.accept)
+        lay.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
 
     # ================================================================== lifecycle
     def is_busy(self) -> bool:

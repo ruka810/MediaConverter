@@ -63,6 +63,10 @@ class QueueTable(QTableWidget):
     removeRequested = Signal(str)
     infoRequested = Signal(str)
     openOutputRequested = Signal(str)
+    openFileRequested = Signal(str)
+    retryRequested = Signal(str)
+    overrideFormatRequested = Signal(str)
+    logRequested = Signal(str)
 
     def __init__(self, theme: str = "dark", parent: Optional[QWidget] = None):
         super().__init__(0, 6, parent)
@@ -312,6 +316,14 @@ class QueueTable(QTableWidget):
         act_info = menu.addAction("文件信息")
         act_open = menu.addAction("打开输出位置")
         act_open.setEnabled(bool(job.output_path and os.path.isfile(job.output_path)))
+        act_open_file = menu.addAction("打开输出文件")
+        act_open_file.setEnabled(bool(job.output_path and os.path.isfile(job.output_path)))
+        act_override = menu.addAction("单独设置输出格式…")
+        act_override.setEnabled(job.status != JobStatus.RUNNING)
+        act_retry = menu.addAction("重试任务")
+        act_retry.setEnabled(job.status in (JobStatus.FAILED, JobStatus.CANCELED, JobStatus.SKIPPED))
+        act_log = menu.addAction("查看日志…")
+        act_log.setEnabled(bool(job.error or getattr(job, "_log_tail", "")))
         menu.addSeparator()
         act_remove = menu.addAction("移除任务")
         act_remove.setEnabled(job.status != JobStatus.RUNNING)
@@ -320,5 +332,13 @@ class QueueTable(QTableWidget):
             self.infoRequested.emit(job.id)
         elif chosen == act_open:
             self.openOutputRequested.emit(job.id)
+        elif chosen == act_open_file:
+            self.openFileRequested.emit(job.id)
+        elif chosen == act_override:
+            self.overrideFormatRequested.emit(job.id)
+        elif chosen == act_retry:
+            self.retryRequested.emit(job.id)
+        elif chosen == act_log:
+            self.logRequested.emit(job.id)
         elif chosen == act_remove:
             self.removeRequested.emit(job.id)

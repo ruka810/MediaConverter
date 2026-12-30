@@ -207,6 +207,9 @@ class AudioExportPage(QWidget):
 
         self.adv_section = CollapsibleSection("高级重采样设置", expanded=False)
         card.body().addWidget(self.adv_section)
+        _states = self.settings.get("section_states", {})
+        self.adv_section.set_expanded(bool(_states.get("audio_export_adv", False)) if isinstance(_states, dict) else False)
+        self.adv_section.toggled.connect(self._on_adv_toggled)
         body = self.adv_section.body_layout
 
         self.filter_size_spin = SpinBox()
@@ -322,6 +325,11 @@ class AudioExportPage(QWidget):
         self.mode_info_label = self._muted("")
         card.body().addWidget(self.mode_info_label)
 
+        self.confirm_check = QCheckBox("导出前显示确认摘要")
+        self.confirm_check.setChecked(bool(self.settings.get("audio_export_confirm", True)))
+        self.confirm_check.toggled.connect(self._on_confirm_toggled)
+        card.body().addWidget(self.confirm_check)
+
         self.video_container = QWidget()
         v_layout = QVBoxLayout(self.video_container)
         v_layout.setContentsMargins(0, 4, 0, 0)
@@ -339,6 +347,13 @@ class AudioExportPage(QWidget):
 
         self.video_info_label = self._muted("")
         v_layout.addWidget(self.video_info_label)
+
+        self.replace_container_combo = ComboBox()
+        self.replace_container_combo.addItem("MKV（FLAC 无损音轨）", "mkv")
+        self.replace_container_combo.addItem("MP4（ALAC 无损音轨）", "mp4")
+        self.replace_container_combo.currentIndexChanged.connect(self._on_replace_container_changed)
+        self.replace_container_row = field_row("换轨容器", self.replace_container_combo, 110)
+        v_layout.addWidget(self.replace_container_row)
 
         sync_row = QHBoxLayout()
         sync_row.setSpacing(8)
@@ -578,14 +593,34 @@ class AudioExportPage(QWidget):
     # ================================================================== handlers: mode / sync / timing
     def _refresh_mode_ui(self) -> None:
         replace = self.mode_combo.currentData() == "replace"
+        container = str(self.replace_container_combo.currentData() or "mkv")
         self.codec_combo.setVisible(not replace)
-        self.keep_flac_check.setVisible(replace)
+        self.replace_container_row.setVisible(replace)
+        self.keep_flac_check.setVisible(replace and container == "mkv")
         self.video_container.setVisible(replace)
-        self.mode_info_label.setText(
-            "直接复制画面，封装新的 FLAC 音轨，适合生成投稿用 MKV。"
-            if replace else
-            "FLAC 是压缩无损格式，文件通常更小。WAV 适合导入剪辑或混音工程。"
-        )
+        if replace:
+            if container == "mp4":
+                self.mode_info_label.setText("直接复制画面，封装为 MP4，新音轨为 ALAC 无损；MP4 容器下不另存独立 FLAC。")
+            else:
+                self.mode_info_label.setText("直接复制画面，封装新的 FLAC 音轨为 MKV，适合生成投稿用文件；可同时保存独立 FLAC。")
+        else:
+            self.mode_info_label.setText("FLAC 是压缩无损格式，文件通常更小。WAV 适合导入剪辑或混音工程。")
+
+    def _on_replace_container_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        self._refresh_mode_ui()
+        self._refresh_controls()
+
+    def _on_confirm_toggled(self, checked: bool) -> None:
+        self.settings.set("audio_export_confirm", bool(checked))
+
+    def _on_adv_toggled(self, expanded: bool) -> None:
+        states = self.settings.get("section_states", {})
+        if not isinstance(states, dict):
+            states = {}
+        states["audio_export_adv"] = bool(expanded)
+        self.settings.set("section_states", states)
 
     def _on_mode_changed(self, *_args) -> None:
         if self._suppress:
@@ -856,9 +891,10 @@ class AudioExportPage(QWidget):
             return path, None
 
         assert self.video_info is not None
+        container = str(self.replace_container_combo.currentData() or "mkv")
         video_stem = os.path.splitext(os.path.basename(self.video_info.path))[0].strip() or "video"
-        video_name = f"{video_stem}_{settings.label}.mkv"
-        keep_audio = self.keep_flac_check.isChecked()
+        video_name = f"{video_stem}_{settings.label}.{container}"
+        keep_audio = self.keep_flac_check.isChecked() and container == "mkv"
         if policy == "skip":
             targets = [os.path.join(folder, video_name)]
             if keep_audio:
@@ -869,8 +905,7 @@ class AudioExportPage(QWidget):
             return (os.path.join(folder, audio_name) if keep_audio else None), os.path.join(folder, video_name)
         if policy == "overwrite":
             return (os.path.join(folder, audio_name) if keep_audio else None), os.path.join(folder, video_name)
-        video_path = self._unique_path(folder, video_stem, "_" + settings.label, "mkv", set())
-        video_path = os.path.join(video_path) if os.path.isdir(video_path) else video_path
+        video_path = self._unique_path(folder, video_stem, "_" + settings.label, container, set())
         reserved = {video_path}
         audio_path = None
         if keep_audio:
@@ -915,25 +950,29 @@ class AudioExportPage(QWidget):
             self._show_error(exc)
             return
 
+        container = str(self.replace_container_combo.currentData() or "mkv")
+        replace_audio_codec = "alac" if replace and container == "mp4" else "flac"
         channels = stream_channels(find_audio_stream(self.source_info))
         lines = [f"{rate_label(settings.rate)} / {settings.bits} bit / {channels} 声道", f"音量调整 {gain:+g} dB"]
         if peak is not None and max(peak.sample, peak.true) + gain >= 0:
             lines.append("当前音量可能削波。可返回并应用建议增益。")
         if replace:
             tail_label = self.tail_combo.currentText()
-            lines.append(f"复制画面，封装 FLAC。音频偏移 {offset:+d} 毫秒，{tail_label}。")
+            container_label = "MP4（ALAC 无损音轨）" if container == "mp4" else "MKV（FLAC 无损音轨）"
+            lines.append(f"复制画面，封装为 {container_label}。音频偏移 {offset:+d} 毫秒，{tail_label}。")
             if self._sync is not None and self._sync.offset_ms is not None and abs(self._sync.offset_ms - offset) > 1:
                 lines.append(f"当前偏移与波形建议 {self._sync.offset_ms:+d} 毫秒不同，请确认。")
         lines.extend(str(p) for p in (audio_path, video_path) if p)
-        reply = QMessageBox.question(
-            self,
-            "确认导出",
-            "\n\n".join(lines),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
+        if self.confirm_check.isChecked():
+            reply = QMessageBox.question(
+                self,
+                "确认导出",
+                "\n\n".join(lines),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
 
         request = AudioExportRequest(
             source_info=self.source_info,
@@ -945,6 +984,7 @@ class AudioExportPage(QWidget):
             video_output_path=video_path,
             offset_ms=offset,
             trim=trim,
+            replace_audio_codec=replace_audio_codec,
         )
         self.bar.set_status("正在转换和验证成品…", False)
         worker = AudioExportWorker(self.tools, request)

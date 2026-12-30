@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QUrl, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QDialog,
     QFileDialog,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -20,11 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from formats import ALL_MEDIA_EXTENSIONS
+from formats import ALL_FORMATS, ALL_MEDIA_EXTENSIONS, KIND_LABELS
 from icons import apply_icon
-from models import Job, JobStatus, MediaInfo
+from models import Job, JobStatus, MediaInfo, STATUS_TEXT
 from presets import PresetStore
-from tasks import QueueController
+from tasks import ProbeWorker, QueueController
 from widgets.common import ComboBox, Divider
 from widgets.drop_area import DropArea
 from widgets.info_dialog import InfoDialog
@@ -51,6 +54,12 @@ class ConvertPage(QWidget):
         self.preset_store = preset_store
         self.theme = theme
         self._last_output_dir = ""
+        self._probe_worker: Optional[ProbeWorker] = None
+        self._queue_sig = None
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.setInterval(400)
+        self._layout_timer.timeout.connect(self._save_layout)
 
         self.controller = QueueController(tools, settings, self)
         self.controller.jobs_changed.connect(self._on_jobs_changed)
@@ -129,6 +138,11 @@ class ConvertPage(QWidget):
         self.hint_label = QLabel("")
         self.hint_label.setProperty("role", "muted")
         queue_row.addWidget(self.hint_label)
+        self.clear_done_btn = QPushButton("清空已完成")
+        self.clear_done_btn.setProperty("role", "ghost")
+        self.clear_done_btn.setToolTip("移除已完成 / 已跳过 / 失败 / 已取消的任务")
+        self.clear_done_btn.clicked.connect(self._clear_finished)
+        queue_row.addWidget(self.clear_done_btn)
         file_layout.addLayout(queue_row)
 
         self.table = QueueTable(theme=self.theme)
@@ -136,6 +150,10 @@ class ConvertPage(QWidget):
         self.table.removeRequested.connect(self._remove_job)
         self.table.infoRequested.connect(self._show_info)
         self.table.openOutputRequested.connect(self._open_output_for)
+        self.table.openFileRequested.connect(self._open_output_file)
+        self.table.retryRequested.connect(self._retry_job)
+        self.table.overrideFormatRequested.connect(self._override_format)
+        self.table.logRequested.connect(self._show_log)
         self.table.itemSelectionChanged.connect(self._update_toolbar_state)
         file_layout.addWidget(self.table, 1)
 
@@ -156,6 +174,9 @@ class ConvertPage(QWidget):
         self.body_splitter.setStretchFactor(0, 1)
         self.body_splitter.setStretchFactor(1, 1)
         self.body_splitter.setSizes([650, 600])
+        self._restore_layout()
+        self.body_splitter.splitterMoved.connect(lambda *_: self._layout_timer.start())
+        self.left_splitter.splitterMoved.connect(lambda *_: self._layout_timer.start())
         root.addWidget(self.body_splitter, 1)
 
         # ---------------- bottom action bar
@@ -238,6 +259,7 @@ class ConvertPage(QWidget):
         added = 0
         ignored = 0
         duplicates = 0
+        new_jobs: list[Job] = []
         for path in files:
             ext = os.path.splitext(path)[1].lower()
             if ext not in ALL_MEDIA_EXTENSIONS:
@@ -248,32 +270,182 @@ class ConvertPage(QWidget):
                 duplicates += 1
                 continue
             existing.add(key)
-            info: Optional[MediaInfo] = None
-            try:
-                info = self.tools.probe(path)
-            except Exception:  # noqa: BLE001
-                info = None
-            job = Job(input_path=path, info=info, options=options_snapshot.copy())
+            job = Job(input_path=path, info=None, options=options_snapshot.copy())
             self.controller.add_job(job)
+            new_jobs.append(job)
             added += 1
 
         if added == 0 and files:
             QMessageBox.information(self, "添加文件", "未找到支持的音视频或图片文件。")
         bits = []
         if added:
-            bits.append(f"已添加 {added} 个文件")
+            bits.append(f"已添加 {added} 个文件，后台解析中")
         if duplicates:
             bits.append(f"跳过重复 {duplicates} 个")
         if ignored:
             bits.append(f"忽略不支持的文件 {ignored} 个")
         if bits:
             self.hint_label.setText(" · ".join(bits))
+        if new_jobs:
+            self._start_probe(new_jobs)
+
+    def _start_probe(self, jobs: list[Job]) -> None:
+        if not jobs:
+            return
+        if self._probe_worker is not None:
+            self._probe_worker.cancel()
+            self._probe_worker.wait(800)
+            try:
+                self._probe_worker.deleteLater()
+            except Exception:
+                pass
+            self._probe_worker = None
+        worker = ProbeWorker(self.tools, jobs, self)
+        worker.probed.connect(self._on_job_probed)
+        worker.finished_all.connect(lambda w=worker: self._on_probe_done(w))
+        self._probe_worker = worker
+        worker.start()
+
+    def _on_job_probed(self, job_id: str, info) -> None:
+        job = self.controller.find_job(job_id)
+        if job is None or info is None or job.info is not None:
+            return
+        job.info = info
+        self.controller.job_updated.emit(job_id)
+
+    def _on_probe_done(self, worker: ProbeWorker) -> None:
+        if self._probe_worker is worker:
+            self._probe_worker = None
+        try:
+            worker.wait(300)
+            worker.deleteLater()
+        except Exception:
+            pass
+        self.hint_label.setText("")
+
+    # ================================================================== layout memory
+    def _restore_layout(self) -> None:
+        defaults = {"convert_body_split": [650, 600], "convert_left_split": [260, 430]}
+        splitters = {"convert_body_split": self.body_splitter, "convert_left_split": self.left_splitter}
+        for key, splitter in splitters.items():
+            sizes = self.settings.get(key, None)
+            applied = False
+            if isinstance(sizes, list) and len(sizes) == 2:
+                try:
+                    w, h = int(sizes[0]), int(sizes[1])
+                    if w > 50 and h > 50:
+                        splitter.setSizes([w, h])
+                        applied = True
+                except (TypeError, ValueError):
+                    applied = False
+            if not applied:
+                splitter.setSizes(defaults[key])
+
+    def _save_layout(self) -> None:
+        try:
+            self.settings.update({
+                "convert_body_split": [int(v) for v in self.body_splitter.sizes()],
+                "convert_left_split": [int(v) for v in self.left_splitter.sizes()],
+            })
+        except Exception:
+            pass
+
+    def reset_layout(self) -> None:
+        self.body_splitter.setSizes([650, 600])
+        self.left_splitter.setSizes([260, 430])
+        self.panel.reset_layout()
+        self._save_layout()
+        self._layout_timer.stop()
 
     # ================================================================== job actions
     def _remove_selected(self) -> None:
         for job_id in self.table.selected_ids():
             self.controller.remove_job(job_id)
         self.hint_label.setText("")
+
+    def _clear_finished(self) -> None:
+        finished_statuses = {JobStatus.DONE, JobStatus.SKIPPED, JobStatus.FAILED, JobStatus.CANCELED}
+        removed = 0
+        for job in list(self.controller.jobs):
+            if job.status in finished_statuses and self.controller.remove_job(job.id):
+                removed += 1
+        if removed:
+            self.hint_label.setText(f"已清理 {removed} 个已完成/失败任务")
+
+    def _retry_job(self, job_id: str) -> None:
+        job = self.controller.find_job(job_id)
+        if job is None or job.status == JobStatus.RUNNING:
+            return
+        job.status = JobStatus.WAITING
+        job.progress = 0.0
+        job.speed = ""
+        job.eta = ""
+        job.error = ""
+        job.output_path = ""
+        try:
+            setattr(job, "_log_tail", "")
+        except Exception:
+            pass
+        self.controller.job_updated.emit(job.id)
+        self.hint_label.setText(f"已重新加入等待：{job.name}")
+        self.controller.start()
+
+    def _open_output_file(self, job_id: str) -> None:
+        job = self.controller.find_job(job_id)
+        if job is None or not job.output_path or not os.path.isfile(job.output_path):
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(job.output_path))
+
+    def _override_format(self, job_id: str) -> None:
+        job = self.controller.find_job(job_id)
+        if job is None or job.status == JobStatus.RUNNING:
+            return
+        displays: list[str] = []
+        mapping: dict[str, str] = {}
+        for key, spec in ALL_FORMATS.items():
+            text = f"{spec.label}（{KIND_LABELS.get(spec.kind, spec.kind)}）— {spec.desc}"
+            displays.append(text)
+            mapping[text] = key
+        current = next((t for t, k in mapping.items() if k == job.options.target_format), displays[0])
+        chosen, ok = QInputDialog.getItem(self, "单独设置输出格式", f"为「{job.name}」单独选择输出格式：", displays, displays.index(current) if current in displays else 0, False)
+        if not ok or chosen not in mapping:
+            return
+        key = mapping[chosen]
+        spec = ALL_FORMATS[key]
+        info = job.info
+        if info is not None:
+            in_kind = info.kind or "video"
+            if (in_kind == "image" and spec.kind != "image") or (in_kind != "image" and spec.kind == "image") or (in_kind == "audio" and spec.kind == "video"):
+                QMessageBox.warning(self, "单独设置输出格式", "该输出格式与这个文件的类型不兼容。")
+                return
+        job.options.target_format = key
+        self.controller.job_updated.emit(job.id)
+        self.hint_label.setText(f"已将「{job.name}」单独设置为 {spec.label}")
+
+    def _show_log(self, job_id: str) -> None:
+        job = self.controller.find_job(job_id)
+        if job is None:
+            return
+        parts = []
+        if job.error:
+            parts.append(job.error)
+        tail = str(getattr(job, "_log_tail", "") or "").strip()
+        if tail and tail not in (job.error or ""):
+            parts.append(tail)
+        text = "\n".join(parts) or "暂无日志。"
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"任务日志 - {job.name}")
+        dialog.resize(640, 400)
+        layout = QVBoxLayout(dialog)
+        text_edit = QPlainTextEdit()
+        text_edit.setReadOnly(True)
+        text_edit.setPlainText(text)
+        layout.addWidget(text_edit, 1)
+        close_btn = QPushButton("关闭")
+        close_btn.setProperty("role", "primary")
+        close_btn.clicked.connect(dialog.accept)
+        layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
 
     def _remove_job(self, job_id: str) -> None:
         if not self.controller.remove_job(job_id):
@@ -362,13 +534,19 @@ class ConvertPage(QWidget):
             self._update_overall()
 
     # ================================================================== queue dropdown
-    def _refresh_queue_combo(self) -> None:
+    def _refresh_queue_combo(self, force: bool = False) -> None:
         jobs = self.controller.jobs
+        sig = tuple((job.id, job.status.value, int(max(0.0, job.progress) // 10)) for job in jobs)
+        if not force and sig == self._queue_sig and self.queue_combo.count() == len(jobs) + 1:
+            return
+        self._queue_sig = sig
         self.queue_combo.blockSignals(True)
         self.queue_combo.clear()
         self.queue_combo.addItem(f"文件队列（{len(jobs)}）", "")
         for idx, job in enumerate(jobs, start=1):
-            self.queue_combo.addItem(f"{idx}. {job.name}", job.id)
+            status_text = STATUS_TEXT.get(job.status, str(job.status))
+            progress_text = f" {int(max(0.0, job.progress))}%" if job.status == JobStatus.RUNNING else ""
+            self.queue_combo.addItem(f"{idx}. {job.name} · {status_text}{progress_text}", job.id)
             item = self.queue_combo.model().item(self.queue_combo.count() - 1)
             if item is not None:
                 item.setToolTip(job.input_path)
@@ -391,7 +569,7 @@ class ConvertPage(QWidget):
     # ================================================================== state refresh
     def _on_jobs_changed(self) -> None:
         self.table.sync_jobs(self.controller.jobs)
-        self._refresh_queue_combo()
+        self._refresh_queue_combo(force=True)
         self._update_overall()
         self._update_toolbar_state()
 
@@ -399,6 +577,7 @@ class ConvertPage(QWidget):
         job = self.controller.find_job(job_id)
         if job is not None:
             self.table.update_row(job)
+        self._refresh_queue_combo()
         self._update_overall()
         self._update_toolbar_state()
 
@@ -474,4 +653,10 @@ class ConvertPage(QWidget):
             self.table.update_row(job)
 
     def shutdown(self) -> None:
+        self._save_layout()
+        self._layout_timer.stop()
+        if self._probe_worker is not None:
+            self._probe_worker.cancel()
+            self._probe_worker.wait(1500)
+            self._probe_worker = None
         self.controller.shutdown()
