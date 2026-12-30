@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import time
 from typing import Optional
 
@@ -23,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from audio_tools import AudioToolCancelled, clock, find_audio_stream, audio_stream_description
+from audio_tools import clock, find_audio_stream, audio_stream_description
 from formats import (
     ALL_FORMATS,
     AUDIO_CODECS,
@@ -44,7 +43,6 @@ from trim_tools import (
     compute_waveform,
     extract_frame_png,
     find_ffplay,
-    make_audio_preview_wav,
     plan_trim_audio,
     plan_trim_video,
     sanitize_filename,
@@ -68,13 +66,6 @@ from widgets.drop_area import DropArea
 
 VIDEO_TRIM_EXTS = VIDEO_EXTENSIONS - {".gif"}
 AUDIO_TRIM_EXTS = AUDIO_EXTENSIONS | VIDEO_EXTENSIONS
-
-try:  # Windows only audio audition
-    import winsound  # type: ignore
-except Exception:  # pragma: no cover
-    winsound = None  # type: ignore
-
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def _unique_path(folder: str, stem: str, ext: str) -> str:
@@ -105,316 +96,6 @@ def _ext_filter(exts) -> str:
 
 
 # ====================================================================== custom painting widgets
-
-
-class LegacyRangeTimeline(QWidget):
-    """(legacy unused) Trim timeline with draggable start/end handles and a playhead."""
-
-    rangeChanged = Signal(float, float)
-    seeked = Signal(float)
-
-    def __init__(self, theme: str = "dark", parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self._pal = theme_palette(theme)
-        self.duration = 0.0
-        self.start = 0.0
-        self.end = 0.0
-        self.playhead = 0.0
-        self._drag: Optional[str] = None
-        self.setMinimumHeight(64)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._margin = 14
-
-    def set_duration(self, duration: float) -> None:
-        self.duration = max(0.0, float(duration or 0.0))
-        self.start = 0.0
-        self.end = self.duration
-        self.playhead = 0.0
-        self.update()
-
-    def set_range(self, start: float, end: float) -> None:
-        if self.duration <= 0:
-            self.start = max(0.0, start)
-            self.end = max(self.start, end)
-        else:
-            self.start = max(0.0, min(start, self.duration))
-            self.end = max(self.start, min(end, self.duration))
-        self.update()
-
-    def set_playhead(self, value: float) -> None:
-        if self.duration > 0:
-            value = max(0.0, min(self.duration, value))
-        self.playhead = max(0.0, value)
-        self.update()
-
-    def _x_for_time(self, value: float) -> float:
-        width = max(1.0, self.width() - 2 * self._margin)
-        if self.duration <= 0:
-            return self._margin
-        return self._margin + width * max(0.0, min(self.duration, value)) / self.duration
-
-    def _time_for_x(self, x: float) -> float:
-        width = max(1.0, self.width() - 2 * self._margin)
-        if self.duration <= 0:
-            return 0.0
-        return max(0.0, min(1.0, (x - self._margin) / width)) * self.duration
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(0, 2, self.width(), self.height() - 4)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self._pal["surface2"]))
-        painter.drawRoundedRect(rect, 8, 8)
-
-        track_y = 22.0
-        track_h = 8.0
-        left = self._x_for_time(0.0)
-        right = self._x_for_time(self.duration)
-        # track line
-        painter.setBrush(QColor(self._pal["border"]))
-        painter.drawRoundedRect(QRectF(left, track_y, max(1.0, right - left), track_h), 4, 4)
-        # kept range
-        if self.duration > 0:
-            sx = self._x_for_time(self.start)
-            ex = self._x_for_time(self.end)
-            accent = QColor(self._pal["accent"])
-            sel = QColor(accent)
-            sel.setAlpha(170)
-            painter.setBrush(sel)
-            painter.drawRoundedRect(QRectF(sx, track_y, max(2.0, ex - sx), track_h), 4, 4)
-            # handles
-            painter.setBrush(QColor(self._pal["accent"]))
-            for hx in (sx, ex):
-                painter.drawEllipse(QPointF(hx, track_y + track_h / 2), 7, 7)
-                painter.setBrush(QColor(self._pal["surface"]))
-                painter.drawEllipse(QPointF(hx, track_y + track_h / 2), 2.5, 2.5)
-                painter.setBrush(QColor(self._pal["accent"]))
-            # playhead
-            px = self._x_for_time(self.playhead)
-            pen = QPen(QColor(self._pal["text"]))
-            pen.setWidth(2)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(px, track_y - 6), QPointF(px, self.height() - 8))
-            # labels
-            painter.setPen(QColor(self._pal["text_muted"]))
-            font = painter.font()
-            font.setPointSize(8)
-            painter.setFont(font)
-            fm = painter.fontMetrics()
-            labels = [("0:00", self._x_for_time(0)), (clock(self.duration), self._x_for_time(self.duration))]
-            for text, lx in labels:
-                tw = fm.horizontalAdvance(text)
-                tx = lx - tw / 2 if lx > self.width() / 2 else lx
-                tx = max(2.0, min(self.width() - tw - 2, tx))
-                painter.drawText(QPointF(tx, self.height() - 8), text)
-        painter.end()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if self.duration <= 0 or event.button() != Qt.MouseButton.LeftButton:
-            return
-        x = event.position().x()
-        sx = self._x_for_time(self.start)
-        ex = self._x_for_time(self.end)
-        if abs(x - sx) <= 9:
-            self._drag = "start"
-        elif abs(x - ex) <= 9:
-            self._drag = "end"
-        else:
-            self._drag = "seek"
-            self.playhead = self._time_for_x(x)
-            self.update()
-            self.seeked.emit(self.playhead)
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self.duration <= 0 or self._drag is None:
-            return
-        x = event.position().x()
-        t = self._time_for_x(x)
-        if self._drag == "start":
-            new_start = max(0.0, min(t, max(0.0, self.end - 0.05)))
-            if new_start != self.start:
-                self.start = new_start
-                self.update()
-                self.rangeChanged.emit(self.start, self.end)
-        elif self._drag == "end":
-            new_end = min(self.duration, max(t, min(self.duration, self.start + 0.05)))
-            if new_end != self.end:
-                self.end = new_end
-                self.update()
-                self.rangeChanged.emit(self.start, self.end)
-        else:
-            new_t = t
-            if new_t != self.playhead:
-                self.playhead = new_t
-                self.update()
-                self.seeked.emit(self.playhead)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        self._drag = None
-
-
-class LegacyWaveformWidget(QWidget):
-    """(legacy unused) Audio waveform with selection drag, trim shading and mute regions."""
-
-    selectionChanged = Signal(float, float)
-
-    def __init__(self, theme: str = "dark", parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self._pal = theme_palette(theme)
-        self.duration = 0.0
-        self.envelope: list[float] = []
-        self.trim_start = 0.0
-        self.trim_end = 0.0
-        self.mute_regions: list[tuple[float, float]] = []
-        self.selection: Optional[tuple[float, float]] = None
-        self._drag_anchor: Optional[float] = None
-        self.setMinimumHeight(210)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._margin = 10
-
-    def set_data(self, duration: float, envelope: list[float]) -> None:
-        self.duration = max(0.0, duration)
-        self.envelope = list(envelope)
-        self.update()
-
-    def set_trim(self, start: float, end: float) -> None:
-        self.trim_start = max(0.0, start)
-        self.trim_end = max(self.trim_start, end)
-        self.update()
-
-    def set_mute_regions(self, regions: list[tuple[float, float]]) -> None:
-        self.mute_regions = list(regions)
-        self.update()
-
-    def set_selection(self, selection: Optional[tuple[float, float]]) -> None:
-        self.selection = selection
-        self.update()
-
-    def _x_for_time(self, value: float) -> float:
-        width = max(1.0, self.width() - 2 * self._margin)
-        if self.duration <= 0:
-            return self._margin
-        return self._margin + width * max(0.0, min(self.duration, value)) / self.duration
-
-    def _time_for_x(self, x: float) -> float:
-        width = max(1.0, self.width() - 2 * self._margin)
-        if self.duration <= 0:
-            return 0.0
-        return max(0.0, min(1.0, (x - self._margin) / width)) * self.duration
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(0, 0, self.width(), self.height())
-        painter.setPen(QPen(QColor(self._pal["border_soft"])))
-        painter.setBrush(QColor(self._pal["input_bg"]))
-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
-
-        margin = self._margin
-        draw_rect = QRectF(margin, 10, max(1.0, self.width() - 2 * margin), self.height() - 28)
-        mid_y = draw_rect.center().y()
-        max_half = max(1.0, draw_rect.height() / 2 - 2)
-
-        accent = QColor(self._pal["accent"])
-        wave_color = QColor(self._pal["text_muted"])
-        wave_color.setAlpha(200)
-        if self.envelope:
-            n = len(self.envelope)
-            bar_w = draw_rect.width() / n
-            painter.setPen(QPen(wave_color, max(1.0, bar_w * 0.7)))
-            for i, value in enumerate(self.envelope):
-                x = draw_rect.left() + (i + 0.5) * bar_w
-                half = max(1.0, value * max_half)
-                painter.drawLine(QPointF(x, mid_y - half), QPointF(x, mid_y + half))
-        else:
-            painter.setPen(QColor(self._pal["text_muted"]))
-            painter.drawText(draw_rect, Qt.AlignmentFlag.AlignCenter, "选择音频文件后显示波形")
-
-        # dim outside trimmed range
-        if self.duration > 0:
-            shade = QColor(self._pal["bg"])
-            shade.setAlpha(150)
-            painter.setPen(Qt.PenStyle.NoPen)
-            sx = self._x_for_time(self.trim_start)
-            ex = self._x_for_time(self.trim_end)
-            if sx > draw_rect.left():
-                painter.setBrush(shade)
-                painter.drawRect(QRectF(draw_rect.left(), draw_rect.top(), sx - draw_rect.left(), draw_rect.height()))
-            if ex < draw_rect.right():
-                painter.setBrush(shade)
-                painter.drawRect(QRectF(ex, draw_rect.top(), draw_rect.right() - ex, draw_rect.height()))
-
-            # muted regions in red
-            red = QColor("#FF5C5C")
-            red_fill = QColor(red)
-            red_fill.setAlpha(90)
-            for m_start, m_end in self.mute_regions:
-                mx1 = self._x_for_time(max(m_start, 0.0))
-                mx2 = self._x_for_time(min(m_end, self.duration))
-                if mx2 > mx1:
-                    painter.setBrush(red_fill)
-                    painter.setPen(QPen(red, 1.2))
-                    painter.drawRect(QRectF(mx1, draw_rect.top(), mx2 - mx1, draw_rect.height()))
-            # mute labels
-            painter.setPen(QColor("#FFB0B0"))
-            font = painter.font()
-            font.setPointSize(8)
-            painter.setFont(font)
-            for m_start, m_end in self.mute_regions:
-                mx1 = self._x_for_time(max(m_start, 0.0))
-                if 0 <= mx1 <= self.width():
-                    painter.drawText(QPointF(mx1 + 4, draw_rect.bottom() - 4), "静音")
-
-            # selection highlight
-            if self.selection is not None:
-                a, b = self.selection
-                sel1 = self._x_for_time(min(a, b))
-                sel2 = self._x_for_time(max(a, b))
-                fill = QColor(accent)
-                fill.setAlpha(55)
-                painter.setBrush(fill)
-                painter.setPen(QPen(accent, 1.5))
-                painter.drawRect(QRectF(sel1, draw_rect.top(), max(1.0, sel2 - sel1), draw_rect.height()))
-
-            # time labels
-            painter.setPen(QColor(self._pal["text_muted"]))
-            painter.drawText(QPointF(margin, self.height() - 8), "0:00")
-            end_text = clock(self.duration)
-            tw = painter.fontMetrics().horizontalAdvance(end_text)
-            painter.drawText(QPointF(self.width() - margin - tw, self.height() - 8), end_text)
-        painter.end()
-
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        if self.duration <= 0 or event.button() != Qt.MouseButton.LeftButton:
-            return
-        t = self._time_for_x(event.position().x())
-        self._drag_anchor = t
-        self.selection = (t, t)
-        self.update()
-
-    def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._drag_anchor is None or self.duration <= 0:
-            return
-        t = self._time_for_x(event.position().x())
-        self.selection = (self._drag_anchor, t)
-        self.update()
-        self.selectionChanged.emit(min(self._drag_anchor, t), max(self._drag_anchor, t))
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._drag_anchor is None or self.duration <= 0:
-            return
-        t = self._time_for_x(event.position().x())
-        a, b = min(self._drag_anchor, t), max(self._drag_anchor, t)
-        self._drag_anchor = None
-        if b - a < 1e-4:
-            self.selection = None
-            self.update()
-            self.selectionChanged.emit(0.0, 0.0)
-        else:
-            self.selection = (a, b)
-            self.update()
-            self.selectionChanged.emit(a, b)
 
 
 class ImagePreviewLabel(QLabel):
@@ -705,6 +386,7 @@ class VideoTrimPage(QWidget):
         self._update_clip_duration()
         self._set_controls_enabled(True)
         self.bar.set_status("已读取视频。拖动时间轴或修改起止时间后点击「开始裁剪视频」。", False)
+        self.timeline.setFocus()
         self._request_frame(0.0, delay_ms=10)
 
     # ---------------------------------------------------------------- preview / timeline
@@ -966,9 +648,6 @@ class AudioTrimPage(QWidget):
         self.selection: Optional[tuple[float, float]] = None
         self._suppress = False
         self._wave_worker: Optional[CallableWorker] = None
-        self._preview_worker: Optional[CallableWorker] = None
-        self._preview_path = ""
-        self._previewing = False
         self._playing = False
         self._play_from = 0.0
         self._play_end = 0.0
@@ -1279,6 +958,7 @@ class AudioTrimPage(QWidget):
         self.waveform.set_data(self.duration or duration, self.envelope)
         self.waveform.set_trim(self.trim_start, self.trim_end)
         self._set_controls_enabled(True)
+        self.waveform.setFocus()
         self.bar.set_status("已读取音频波形。在波形上拖动选择区域，可裁剪或静音。", False)
 
     def _on_waveform_failed(self, message: str) -> None:
@@ -1392,75 +1072,6 @@ class AudioTrimPage(QWidget):
         self.trim_end = end
         self.waveform.set_trim(start, end)
         self._update_clip_duration()
-
-    # ---------------------------------------------------------------- audition
-    def _toggle_audition(self) -> None:
-        if self._previewing:
-            self._stop_audition()
-            return
-        if self.source_info is None:
-            QMessageBox.information(self, "音频裁剪", "请先选择音频文件。")
-            return
-        if winsound is None:
-            QMessageBox.warning(self, "音频裁剪", "当前系统不支持试听（仅支持 Windows）。")
-            return
-        if self.end_spin.value() - self.start_spin.value() < 0.05:
-            QMessageBox.warning(self, "音频裁剪", "裁剪范围太短，无法试听。")
-            return
-        if self._preview_worker is not None:
-            return
-        start = float(self.start_spin.value())
-        end = float(self.end_spin.value())
-        path = self.source_path
-        regions = list(self.mute_regions)
-        preview_path = str(ensure_temp_dir() / f"audition_{int(time.time() * 1000)}.wav")
-        self._preview_path = preview_path
-        self.audition_btn.setEnabled(False)
-        self.bar.set_status("正在生成试听音频…", False)
-        worker = CallableWorker(lambda ev: make_audio_preview_wav(self.tools, path, start, end, regions, preview_path))
-        worker.succeeded.connect(self._on_preview_ready)
-        worker.failed.connect(self._on_preview_failed)
-        worker.canceled.connect(lambda: self._detach_preview_worker())
-        self._preview_worker = worker
-        worker.start()
-
-    def _detach_preview_worker(self) -> None:
-        worker = self._preview_worker
-        self._preview_worker = None
-        if worker is not None:
-            worker.wait(300)
-            worker.deleteLater()
-        self.audition_btn.setEnabled(self.source_info is not None and not self.runner.is_busy())
-
-    def _on_preview_ready(self, _result) -> None:
-        self._detach_preview_worker()
-        if winsound is None or not self._preview_path or not os.path.isfile(self._preview_path):
-            return
-        try:
-            winsound.PlaySound(
-                self._preview_path,
-                winsound.SND_FILENAME | winsound.SND_ASYNC,
-            )
-            self._previewing = True
-            self.audition_stop_btn.setEnabled(True)
-            self.bar.set_status("正在试听（可按「停止试听」结束）。", False)
-        except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "音频裁剪", f"无法播放试听音频：{exc}")
-
-    def _on_preview_failed(self, message: str) -> None:
-        self._detach_preview_worker()
-        self.bar.set_status("生成试听失败。", True)
-        QMessageBox.warning(self, "音频裁剪", message or "生成试听失败。")
-
-    def _stop_audition(self) -> None:
-        if winsound is not None:
-            try:
-                winsound.PlaySound(None, 0)
-            except Exception:
-                pass
-        self._previewing = False
-        if hasattr(self, "audition_stop_btn"):
-            self.audition_stop_btn.setEnabled(False)
 
     # ---------------------------------------------------------------- export
     def _start_trim(self) -> None:
@@ -1609,19 +1220,14 @@ class AudioTrimPage(QWidget):
 
     # ---------------------------------------------------------------- lifecycle
     def is_busy(self) -> bool:
-        return self.runner.is_busy() or self._preview_worker is not None or self._playing
+        return self.runner.is_busy() or self._playing
 
     def shutdown(self) -> None:
         self._stop_audition()
-        for attr in ("_wave_worker", "_preview_worker"):
+        for attr in ("_wave_worker",):
             worker = getattr(self, attr)
             if worker is not None:
                 worker.cancel()
                 worker.wait(2000)
                 setattr(self, attr, None)
         self.runner.shutdown()
-        if self._preview_path and os.path.isfile(self._preview_path):
-            try:
-                os.remove(self._preview_path)
-            except OSError:
-                pass

@@ -172,10 +172,14 @@ def main() -> int:
     panel = cp.panel
     check("左右与上下分区为可拖动分隔条",
           cp.body_splitter.count() == 2 and cp.left_splitter.count() == 2)
-    before_sizes = list(cp.body_splitter.sizes())
-    alt_left = 760 if before_sizes[0] < 600 else 460
-    cp.body_splitter.setSizes([alt_left, max(alt_left + 100, sum(before_sizes) - alt_left)])
+    window.resize(1480, 880)
+    pump(200)
+    cp.reset_layout()
     pump(120)
+    before_sizes = list(cp.body_splitter.sizes())
+    alt_left = 460 if before_sizes[0] > 560 else 760
+    cp.body_splitter.setSizes([alt_left, max(alt_left + 100, sum(before_sizes) - alt_left)])
+    pump(150)
     after_sizes = list(cp.body_splitter.sizes())
     check("拖动左右分隔条可调整宽度", after_sizes != before_sizes and after_sizes[0] > 0 and after_sizes[1] > 0,
           f"{before_sizes} -> {after_sizes}")
