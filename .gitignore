@@ -1,0 +1,31 @@
+# Virtual environment & dependencies
+.venv/
+venv/
+env/
+
+# Runtime data / user settings / presets
+data/
+temp/
+
+# Test artifacts & screenshots
+tests/tmp/
+*.log
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+MediaConverter-Source.zip
+*.zip
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
