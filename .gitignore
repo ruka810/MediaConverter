@@ -30,3 +30,6 @@ MediaConverter-Source.zip
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Built exe copied to project root for double-click
+/MediaConverter.exe

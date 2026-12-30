@@ -293,6 +293,58 @@ def plan_trim_audio(
     return plan
 
 
+def start_audio_playback(tools, ffplay_path: str, input_path: str, start_s: float, end_s: float, mute_regions):
+    """Stream trimmed (+muted) audio live into ffplay -nodisp for immediate audition.
+
+    Returns (ffmpeg_proc, ffplay_proc) or None when ffplay is unavailable / launch fails.
+    """
+    if not ffplay_path or not tools or not getattr(tools, "is_ready", False):
+        return None
+    duration = max(0.05, float(end_s) - float(start_s))
+    ff_args = [
+        tools.ffmpeg_path, "-v", "error", "-nostdin",
+        "-ss", f"{max(0.0, float(start_s)):.3f}",
+        "-t", f"{duration:.3f}",
+        "-i", input_path, "-vn", "-map", "0:a:0",
+    ]
+    expr = mute_filter_expr(mute_regions or [], max(0.0, float(start_s)), float(end_s))
+    if expr:
+        ff_args += ["-af", expr]
+    ff_args += ["-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"]
+    ff_proc = None
+    try:
+        ff_proc = subprocess.Popen(
+            ff_args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        play_proc = subprocess.Popen(
+            [ffplay_path, "-nodisp", "-autoexit", "-loglevel", "quiet", "-"],
+            stdin=ff_proc.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        if ff_proc.stdout is not None:
+            ff_proc.stdout.close()
+        return ff_proc, play_proc
+    except OSError:
+        if ff_proc is not None:
+            try:
+                ff_proc.kill()
+            except OSError:
+                pass
+        return None
+
+
+def stop_audio_playback(procs) -> None:
+    if not procs:
+        return
+    for proc in procs:
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+        except OSError:
+            pass
+
+
 def make_audio_preview_wav(
     tools,
     input_path: str,

@@ -48,7 +48,10 @@ from trim_tools import (
     plan_trim_audio,
     plan_trim_video,
     sanitize_filename,
+    start_audio_playback,
+    stop_audio_playback,
 )
+from widgets.trim_widgets import RangeTimeline, WaveformWidget
 from widgets.common import (
     Card,
     ComboBox,
@@ -104,8 +107,8 @@ def _ext_filter(exts) -> str:
 # ====================================================================== custom painting widgets
 
 
-class RangeTimeline(QWidget):
-    """Trim timeline with draggable start/end handles and a playhead."""
+class LegacyRangeTimeline(QWidget):
+    """(legacy unused) Trim timeline with draggable start/end handles and a playhead."""
 
     rangeChanged = Signal(float, float)
     seeked = Signal(float)
@@ -251,8 +254,8 @@ class RangeTimeline(QWidget):
         self._drag = None
 
 
-class WaveformWidget(QWidget):
-    """Audio waveform with selection drag, trim shading and mute regions."""
+class LegacyWaveformWidget(QWidget):
+    """(legacy unused) Audio waveform with selection drag, trim shading and mute regions."""
 
     selectionChanged = Signal(float, float)
 
@@ -468,14 +471,14 @@ class VideoTrimPage(QWidget):
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
         self._frame_timer.timeout.connect(self._start_frame_load)
-        self._ffplay_proc: Optional[subprocess.Popen] = None
-        self._ffplay_poll = QTimer(self)
-        self._ffplay_poll.setInterval(400)
-        self._ffplay_poll.timeout.connect(self._poll_ffplay)
-        self._fallback_timer = QTimer(self)
-        self._fallback_timer.setInterval(120)
-        self._fallback_timer.timeout.connect(self._fallback_tick)
-        self._fallback_playing = False
+        self._playing = False
+        self._play_from = 0.0
+        self._play_end = 0.0
+        self._play_t0 = 0.0
+        self._audio_procs = None
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(70)
+        self._play_timer.timeout.connect(self._play_tick)
         self._last_output_dir = ""
         self.runner = PlanRunController(tools, self)
         self.runner.busyChanged.connect(self._on_busy)
@@ -531,7 +534,8 @@ class VideoTrimPage(QWidget):
         self.set_end_btn = QPushButton("设为终点")
         self.set_end_btn.clicked.connect(lambda: self._set_from_playhead(False))
         row1.addWidget(self.set_end_btn)
-        self.play_btn = QPushButton("播放预览")
+        self.play_btn = QPushButton("播放预览（空格）")
+        self.play_btn.setToolTip("播放/停止（空格）")
         apply_icon(self.play_btn, "play", 14, self.theme, "text")
         self.play_btn.clicked.connect(self._toggle_preview_play)
         row1.addWidget(self.play_btn)
@@ -565,7 +569,7 @@ class VideoTrimPage(QWidget):
         row2.addWidget(self.clip_duration_label)
         left.addLayout(row2)
 
-        hint = QLabel("拖动时间轴上的起点/终点圆点到精确位置，或直接修改起止时间（精确到毫秒）；点击时间轴可查看该时刻画面。「播放预览」会在独立窗口播放裁剪片段（使用随 FFmpeg 安装的 ffplay）。")
+        hint = QLabel("操作：点击/拖动时间轴移动播放头；拖动起点/终点圆点或修改秒数精确裁剪；空格 = 播放/停止（画面上方实时预览 + 声音）；Ctrl+滚轮缩放时间轴、普通滚轮平移、双击时间轴重置缩放。")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         left.addWidget(hint)
@@ -629,7 +633,10 @@ class VideoTrimPage(QWidget):
         self.bar.openRequested.connect(self._open_output_dir)
         root.addWidget(self.bar)
 
+        for btn in self.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._set_controls_enabled(False)
+        self._update_play_buttons()
 
     @staticmethod
     def _caption(text: str, width: int = 64) -> QLabel:
@@ -645,6 +652,8 @@ class VideoTrimPage(QWidget):
         ):
             widget.setEnabled(enabled)
         self.bar.start_btn.setEnabled(enabled and not self.runner.is_busy() and self.source_info is not None)
+        if hasattr(self, "play_btn"):
+            self._update_play_buttons()
 
     # ---------------------------------------------------------------- loading
     def _pick_video(self) -> None:
@@ -725,9 +734,9 @@ class VideoTrimPage(QWidget):
         delta = max(0.0, self.end_s - self.start_s)
         self.clip_duration_label.setText(f"片段时长：{clock(delta)}")
 
-    def _on_seek(self, value: float) -> None:
+    def _on_seek(self, value: float, fast: bool = False) -> None:
         self.playhead_label.setText(f"当前画面：{clock(value)}")
-        self._request_frame(value)
+        self._request_frame(value, delay_ms=15 if fast else 130)
 
     def _set_from_playhead(self, as_start: bool) -> None:
         if self.source_info is None or self.duration <= 0:
@@ -792,7 +801,16 @@ class VideoTrimPage(QWidget):
         if pix.loadFromData(raw):
             self.preview.set_image(pix)
 
-    # ---------------------------------------------------------------- playback preview
+    # ---------------------------------------------------------------- playback preview (in-app frames + live audio)
+    def _is_playing(self) -> bool:
+        return bool(getattr(self, "_playing", False))
+
+    def _update_play_buttons(self) -> None:
+        if not hasattr(self, "play_btn"):
+            return
+        self.play_btn.setText("停止预览（空格）" if self._is_playing() else "播放预览（空格）")
+        self.stop_play_btn.setEnabled(self._is_playing())
+
     def _toggle_preview_play(self) -> None:
         if self._is_playing():
             self._stop_preview_play()
@@ -803,68 +821,62 @@ class VideoTrimPage(QWidget):
         if self.end_s - self.start_s < 0.05:
             QMessageBox.warning(self, "视频裁剪", "裁剪片段太短，无法预览。")
             return
+        self._stop_preview_play()
+        current = float(self.timeline.playhead)
+        play_from = current if self.start_s <= current < self.end_s - 0.02 else self.start_s
+        self._play_from = play_from
+        self._play_end = self.end_s
+        self._play_t0 = time.monotonic()
+        self._playing = True
+        self._audio_procs = None
+        audio_ok = False
         ffplay = find_ffplay(self.tools)
-        if ffplay:
-            args = [
-                ffplay, "-ss", f"{self.start_s:.3f}", "-t", f"{self.end_s - self.start_s:.3f}",
-                "-autoexit", "-loglevel", "quiet",
-                "-window_title", "裁剪预览 - MediaConverter", self.source_path,
-            ]
-            try:
-                self._ffplay_proc = subprocess.Popen(
-                    args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-            except OSError as exc:
-                QMessageBox.warning(self, "视频裁剪", f"无法启动 ffplay：{exc}")
-                return
-            self._ffplay_poll.start()
-            self.bar.set_status("已打开预览窗口（播放裁剪片段），关闭窗口或点击「停止预览」结束。", False)
-            return
-        # fallback: animate frames in-window (no audio)
-        self._fallback_playing = True
-        self.timeline.set_playhead(self.start_s)
-        self._on_seek(self.start_s)
-        self._fallback_timer.start()
-        self.bar.set_status("未找到 ffplay，使用内置逐帧预览（无声音）。", False)
+        if self.source_info.has_audio:
+            if ffplay:
+                procs = start_audio_playback(self.tools, ffplay, self.source_path, play_from, self.end_s, [])
+                if procs is not None:
+                    self._audio_procs = procs
+                    audio_ok = True
+            if not audio_ok:
+                self.bar.set_status("正在播放画面预览（未找到 ffplay，暂无声音）… 空格停止", False)
+            else:
+                self.bar.set_status("正在播放预览（画面 + 声音）… 空格或「停止预览」停止", False)
+        else:
+            self.bar.set_status("正在播放画面预览（该视频无音轨）… 空格停止", False)
+        self.timeline.setFocus()
+        self._play_timer.start()
+        self._update_play_buttons()
 
-    def _fallback_tick(self) -> None:
-        if not self._fallback_playing:
+    def _play_tick(self) -> None:
+        if not self._is_playing():
             return
-        next_t = self.timeline.playhead + 0.12
-        if next_t >= self.end_s:
-            self._stop_preview_play()
+        elapsed = max(0.0, time.monotonic() - self._play_t0)
+        t = self._play_from + elapsed
+        if t >= self._play_end:
+            self.timeline.set_playhead(self._play_end, ensure_visible=True)
+            self._on_seek(self._play_end, fast=True)
+            self._stop_preview_play(finished=True)
             return
-        self.timeline.set_playhead(next_t)
-        self._on_seek(next_t)
+        self.timeline.set_playhead(t, ensure_visible=True)
+        self._on_seek(t, fast=True)
 
-    def _poll_ffplay(self) -> None:
-        if self._ffplay_proc is None:
-            self._ffplay_poll.stop()
+    def _stop_preview_play(self, finished: bool = False) -> None:
+        was = self._is_playing()
+        self._playing = False
+        if hasattr(self, "_play_timer"):
+            self._play_timer.stop()
+        stop_audio_playback(getattr(self, "_audio_procs", None))
+        self._audio_procs = None
+        self._update_play_buttons()
+        if was and hasattr(self, "bar"):
+            self.bar.set_status("预览播放结束。" if finished else "已停止预览。", False)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Space:
+            self._toggle_preview_play()
+            event.accept()
             return
-        if self._ffplay_proc.poll() is not None:
-            self._ffplay_proc = None
-            self._ffplay_poll.stop()
-            self.bar.set_status("预览播放结束。", False)
-
-    def _is_playing(self) -> bool:
-        if self._ffplay_proc is not None and self._ffplay_proc.poll() is None:
-            return True
-        return self._fallback_playing
-
-    def _stop_preview_play(self) -> None:
-        self._fallback_playing = False
-        self._fallback_timer.stop()
-        proc = self._ffplay_proc
-        self._ffplay_proc = None
-        self._ffplay_poll.stop()
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-        if self._is_playing() is False:
-            self.bar.set_status("已停止预览。", False)
+        super().keyPressEvent(event)
 
     # ---------------------------------------------------------------- export
     def _start_trim(self) -> None:
@@ -923,7 +935,7 @@ class VideoTrimPage(QWidget):
             QMessageBox.information(self, "打开输出目录", "还没有已完成的输出目录。")
 
     def is_busy(self) -> bool:
-        return self.runner.is_busy()
+        return self.runner.is_busy() or self._is_playing()
 
     def shutdown(self) -> None:
         self._stop_preview_play()
@@ -957,6 +969,14 @@ class AudioTrimPage(QWidget):
         self._preview_worker: Optional[CallableWorker] = None
         self._preview_path = ""
         self._previewing = False
+        self._playing = False
+        self._play_from = 0.0
+        self._play_end = 0.0
+        self._play_t0 = 0.0
+        self._audio_procs = None
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(50)
+        self._play_timer.timeout.connect(self._play_tick)
         self._last_output_dir = ""
         self.runner = PlanRunController(tools, self)
         self.runner.busyChanged.connect(self._on_busy)
@@ -994,6 +1014,8 @@ class AudioTrimPage(QWidget):
 
         self.waveform = WaveformWidget(theme=self.theme)
         self.waveform.selectionChanged.connect(self._on_selection_changed)
+        self.waveform.trimRangeChanged.connect(self._on_waveform_trim)
+        self.waveform.seeked.connect(self._on_waveform_seek)
         left.addWidget(self.waveform, 1)
 
         action_row = QHBoxLayout()
@@ -1049,7 +1071,8 @@ class AudioTrimPage(QWidget):
 
         row3 = QHBoxLayout()
         row3.setSpacing(8)
-        self.audition_btn = QPushButton("试听当前效果")
+        self.audition_btn = QPushButton("播放试听（空格）")
+        self.audition_btn.setToolTip("播放/停止试听（空格），实时应用裁剪与静音")
         apply_icon(self.audition_btn, "play", 14, self.theme, "text")
         self.audition_btn.clicked.connect(self._toggle_audition)
         row3.addWidget(self.audition_btn)
@@ -1057,7 +1080,7 @@ class AudioTrimPage(QWidget):
         self.audition_stop_btn.setEnabled(False)
         self.audition_stop_btn.clicked.connect(self._stop_audition)
         row3.addWidget(self.audition_stop_btn)
-        hint = QLabel("试听会生成当前裁剪 + 静音后的临时预览（不修改原文件）；精确起止可直接修改上方秒数。")
+        hint = QLabel("操作：波形上点击移动播放头、拖动裁剪/终点圆点精确调整；拖动波形选区后点「静音选区」或「裁剪为选区」；空格＝播放/停止试听（实时应用裁剪与静音）；Ctrl+滚轮缩放波形、普通滚轮平移、双击重置。")
         hint.setProperty("role", "muted")
         hint.setWordWrap(True)
         row3.addWidget(hint, 1)
@@ -1142,7 +1165,10 @@ class AudioTrimPage(QWidget):
         self.bar.openRequested.connect(self._open_output_dir)
         root.addWidget(self.bar)
 
+        for btn in self.findChildren(QPushButton):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._set_controls_enabled(False)
+        self._update_audition_buttons()
         self._on_format_changed()
 
     @staticmethod
@@ -1170,6 +1196,8 @@ class AudioTrimPage(QWidget):
         self.mute_sel_btn.setEnabled(has_sel)
         self.clear_sel_btn.setEnabled(has_sel)
         self.bar.start_btn.setEnabled(enabled and self.source_info is not None and not self.runner.is_busy())
+        if hasattr(self, "audition_btn"):
+            self._update_audition_buttons()
 
     # ---------------------------------------------------------------- loading
     def _pick_audio(self) -> None:
@@ -1216,6 +1244,7 @@ class AudioTrimPage(QWidget):
         self.waveform.set_trim(0.0, self.duration)
         self.waveform.set_mute_regions([])
         self.waveform.set_selection(None)
+        self.waveform.set_playhead(0.0)
         self._update_selection_label()
         self._update_mute_label()
         self._update_clip_duration()
@@ -1495,8 +1524,92 @@ class AudioTrimPage(QWidget):
         else:
             QMessageBox.information(self, "打开输出目录", "还没有已完成的输出目录。")
 
+    # ---------------------------------------------------------------- direct playback (live audio + playhead)
+    def _update_audition_buttons(self) -> None:
+        if not hasattr(self, "audition_btn"):
+            return
+        self.audition_btn.setText("停止试听（空格）" if self._playing else "播放试听（空格）")
+        self.audition_stop_btn.setEnabled(self._playing)
+
+    def _toggle_audition(self) -> None:
+        if self._playing:
+            self._stop_audition()
+            return
+        if self.source_info is None:
+            QMessageBox.information(self, "音频裁剪", "请先选择音频文件。")
+            return
+        if self.trim_end - self.trim_start < 0.05:
+            QMessageBox.warning(self, "音频裁剪", "裁剪范围太短，无法试听。")
+            return
+        self._stop_audition()
+        current = float(self.waveform.playhead)
+        play_from = current if self.trim_start <= current < self.trim_end - 0.02 else self.trim_start
+        self._play_from = play_from
+        self._play_end = self.trim_end
+        self._play_t0 = time.monotonic()
+        self._audio_procs = None
+        ffplay = find_ffplay(self.tools)
+        audio_ok = False
+        if ffplay:
+            procs = start_audio_playback(
+                self.tools, ffplay, self.source_path, play_from, self.trim_end, list(self.mute_regions)
+            )
+            if procs is not None:
+                self._audio_procs = procs
+                audio_ok = True
+        self._playing = True
+        if audio_ok:
+            self.bar.set_status("正在试听（实时应用裁剪与静音）… 空格或「停止试听」停止", False)
+        else:
+            self.bar.set_status("未找到 ffplay，仅显示播放位置（无声音）；请确认 FFmpeg 目录含 ffplay.exe。", False)
+        self.waveform.setFocus()
+        self._play_timer.start()
+        self._update_audition_buttons()
+
+    def _play_tick(self) -> None:
+        if not self._playing:
+            return
+        elapsed = max(0.0, time.monotonic() - self._play_t0)
+        t = self._play_from + elapsed
+        if t >= self._play_end:
+            self.waveform.set_playhead(self._play_end, ensure_visible=True)
+            self._stop_audition(finished=True)
+            return
+        self.waveform.set_playhead(t, ensure_visible=True)
+
+    def _stop_audition(self, finished: bool = False) -> None:
+        was = self._playing
+        self._playing = False
+        if hasattr(self, "_play_timer"):
+            self._play_timer.stop()
+        stop_audio_playback(getattr(self, "_audio_procs", None))
+        self._audio_procs = None
+        self._update_audition_buttons()
+        if was and hasattr(self, "bar"):
+            self.bar.set_status("试听结束。" if finished else "已停止试听。", False)
+
+    def _on_waveform_trim(self, start: float, end: float) -> None:
+        self.trim_start = start
+        self.trim_end = end
+        self._suppress = True
+        self.start_spin.setValue(start)
+        self.end_spin.setValue(end)
+        self._suppress = False
+        self._update_clip_duration()
+
+    def _on_waveform_seek(self, value: float) -> None:
+        self.waveform.set_playhead(value)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Space:
+            self._toggle_audition()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # ---------------------------------------------------------------- lifecycle
     def is_busy(self) -> bool:
-        return self.runner.is_busy() or self._preview_worker is not None
+        return self.runner.is_busy() or self._preview_worker is not None or self._playing
 
     def shutdown(self) -> None:
         self._stop_audition()

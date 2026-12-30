@@ -14,8 +14,8 @@ for p in (str(ROOT), str(ROOT / "app"), str(ROOT / "tests")):
         sys.path.insert(0, p)
 
 from PIL import Image  # noqa: E402
-from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
-from PySide6.QtGui import QWheelEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QKeyEvent, QWheelEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from app.main import MainWindow  # noqa: E402
@@ -431,6 +431,26 @@ def main() -> int:
     wait_until(lambda: vt._frame_worker is None and vt.source_info is not None, timeout=10)
     check("视频裁剪加载视频与预览", vt.source_info is not None and abs(vt.duration - 3.0) < 0.5 and vt.timeline.duration > 0,
           f"dur={vt.duration}")
+    span0 = vt.timeline.view_end - vt.timeline.view_start
+    zoom_event = QWheelEvent(
+        QPointF(300, 20), QPointF(300, 20), QPoint(0, 0), QPoint(0, 120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(vt.timeline, zoom_event)
+    pump(80)
+    check("视频裁剪 Ctrl+滚轮缩放时间轴", (vt.timeline.view_end - vt.timeline.view_start) < span0 - 1e-3,
+          f"{span0} -> {vt.timeline.view_end - vt.timeline.view_start}")
+    vt.timeline.reset_view()
+    pump(40)
+    space_event = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(vt, space_event)
+    pump(180)
+    video_playing = vt._playing
+    QApplication.sendEvent(vt, space_event)
+    pump(150)
+    check("视频裁剪空格键播放/停止", video_playing and not vt._playing, f"on={video_playing} playing={vt._playing}")
+    pump(120)
     vt.start_spin.setValue(0.5)
     vt.end_spin.setValue(1.5)
     pump(120)
@@ -458,6 +478,26 @@ def main() -> int:
     pump(150)
     ok = wait_until(lambda: atp._wave_worker is None and len(atp.envelope) > 100, timeout=15)
     check("音频裁剪加载波形", ok and abs(atp.duration - 3.0) < 0.5, f"buckets={len(atp.envelope)} dur={atp.duration}")
+    span0 = atp.waveform.view_end - atp.waveform.view_start
+    zoom_event2 = QWheelEvent(
+        QPointF(300, 80), QPointF(300, 80), QPoint(0, 0), QPoint(0, 120),
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+        Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(atp.waveform, zoom_event2)
+    pump(80)
+    check("音频裁剪 Ctrl+滚轮缩放波形", (atp.waveform.view_end - atp.waveform.view_start) < span0 - 1e-3,
+          f"{span0} -> {atp.waveform.view_end - atp.waveform.view_start}")
+    atp.waveform.reset_view()
+    pump(40)
+    space_event2 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space, Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(atp, space_event2)
+    pump(180)
+    audio_playing = atp._playing
+    QApplication.sendEvent(atp, space_event2)
+    pump(150)
+    check("音频裁剪空格键试听/停止", audio_playing and not atp._playing, f"on={audio_playing} playing={atp._playing}")
+    pump(120)
     atp.waveform.set_selection((1.0, 2.0))
     atp._on_selection_changed(1.0, 2.0)
     pump(60)

@@ -32,6 +32,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [MediaConverter] Done: dist\MediaConverter.exe
+copy /y "dist\MediaConverter.exe" "MediaConverter.exe" >nul
+echo [MediaConverter] Done: MediaConverter.exe (double-click to run, also copied to dist\MediaConverter.exe)
 pause
 endlocal

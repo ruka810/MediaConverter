@@ -69,7 +69,7 @@ class SettingsPage(QWidget):
         content_layout.addWidget(self._build_appearance_card())
         content_layout.addWidget(self._build_task_card())
         content_layout.addWidget(self._build_data_card())
-        footer = QLabel("MediaConverter v0.2.0 · 基于 Python + PySide6 + FFmpeg 构建")
+        footer = QLabel("MediaConverter v0.2.1 · 基于 Python + PySide6 + FFmpeg 构建")
         footer.setProperty("role", "muted")
         footer.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         content_layout.addSpacing(4)
